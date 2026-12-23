@@ -24,13 +24,14 @@ pipeline {
         string(name: 'HOST_HTTP_PORT', defaultValue: '5000', description: 'Host port published to nginx (container port 80)')
         string(name: 'BACKEND_HOST', defaultValue: 'dublin-bikes-backend', description: 'Backend container DNS name in Docker network')
         string(name: 'BACKEND_PORT', defaultValue: '8080', description: 'Backend container port')
-        string(name: 'SSH_KEY_CREDENTIALS_ID', defaultValue: 'hz-ssh-key', description: 'Jenkins SSH key credential ID')
     }
 
     environment {
         NODE_IMAGE = 'node:24-slim'
         DOCKER_CREDENTIALS_ID = 'docker-hub-credentials'
         SERVER_HOST_CREDENTIALS_ID = 'hz-host'
+        // Not a build parameter: Jenkins would reuse the previous build's default after a change.
+        SSH_KEY_CREDENTIALS_ID = 'hz-ssh-key'
         ENV_FILE_CREDENTIALS_ID = 'dublin-bikes-frontend.env'
         IMAGE_REPOSITORY = 'kaiwenyao/dublin-bikes-frontend'
     }
@@ -140,7 +141,7 @@ pipeline {
                     steps {
                         withCredentials([
                             string(credentialsId: env.SERVER_HOST_CREDENTIALS_ID, variable: 'SERVER_HOST'),
-                            sshUserPrivateKey(credentialsId: params.SSH_KEY_CREDENTIALS_ID, keyFileVariable: 'SSH_KEY', usernameVariable: 'SSH_USER'),
+                            sshUserPrivateKey(credentialsId: env.SSH_KEY_CREDENTIALS_ID, keyFileVariable: 'SSH_KEY', usernameVariable: 'SSH_USER'),
                             usernamePassword(credentialsId: env.DOCKER_CREDENTIALS_ID, usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS'),
                             file(credentialsId: env.ENV_FILE_CREDENTIALS_ID, variable: 'ENV_FILE')
                         ]) {

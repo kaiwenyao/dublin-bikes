@@ -21,13 +21,14 @@ pipeline {
         string(name: 'CONTAINER_NAME', defaultValue: 'dublin-bikes-scraper', description: 'Container name on remote server')
         string(name: 'CONTAINER_ENV_FILE', defaultValue: '/opt/scraper/.env', description: 'Env file path on remote server')
         string(name: 'DOCKER_NETWORK', defaultValue: 'dublin-bikes-network', description: 'Docker network for deployment')
-        string(name: 'SSH_KEY_CREDENTIALS_ID', defaultValue: 'hz-ssh-key', description: 'Jenkins SSH key credential ID')
     }
 
     environment {
         PYTHON_IMAGE = 'python:3.12-slim'
         DOCKER_CREDENTIALS_ID = 'docker-hub-credentials'
         SERVER_HOST_CREDENTIALS_ID = 'hz-host'
+        // Not a build parameter: Jenkins would reuse the previous build's default after a change.
+        SSH_KEY_CREDENTIALS_ID = 'hz-ssh-key'
         ENV_FILE_CREDENTIALS_ID = 'dublin-bikes-scraper.env'
     }
 
@@ -129,7 +130,7 @@ pipeline {
                     steps {
                         withCredentials([
                             string(credentialsId: env.SERVER_HOST_CREDENTIALS_ID, variable: 'SERVER_HOST'),
-                            sshUserPrivateKey(credentialsId: params.SSH_KEY_CREDENTIALS_ID, keyFileVariable: 'SSH_KEY', usernameVariable: 'SSH_USER'),
+                            sshUserPrivateKey(credentialsId: env.SSH_KEY_CREDENTIALS_ID, keyFileVariable: 'SSH_KEY', usernameVariable: 'SSH_USER'),
                             usernamePassword(credentialsId: env.DOCKER_CREDENTIALS_ID, usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS'),
                             file(credentialsId: env.ENV_FILE_CREDENTIALS_ID, variable: 'ENV_FILE')
                         ]) {
