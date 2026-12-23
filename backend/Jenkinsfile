@@ -1,132 +1,48 @@
+// Runs one Maven command in the toolchain container.
+//   - Testcontainers starts sibling containers through the host socket; host networking
+//     makes their published ports reachable on localhost.
+//   - Ryuk is disabled; post { always } removes leftovers by this build's label.
+//   - user.home must be explicit: the agent uid has no passwd entry in the image.
+//   - ~/.cache/jenkins-maven is shared with the other Java pipelines on this node, so
+//     every Maven process must use the file-lock + file-gav options.
+def mvnRun(String mavenArgs) {
+    withEnv(["MVN_CMD=${mavenArgs}"]) {
+        sh '''
+        set -eu
+        maven_repo="$HOME/.cache/jenkins-maven/repository"
+        mkdir -p "$maven_repo"
+        docker run --rm --init --network host \\
+            --label "dev.kaiwen.it.build=$IT_BUILD_TAG" \\
+            --user "$(id -u):$(id -g)" --group-add "$(stat -c %g /var/run/docker.sock)" \\
+            --cpus 2 --memory 4g \\
+            -v "$WORKSPACE:$WORKSPACE" -w "$PWD" \\
+            -v "$maven_repo:/var/cache/maven/repository" \\
+            -v /var/run/docker.sock:/var/run/docker.sock \\
+            -e HOME=/tmp -e JAVA_TOOL_OPTIONS=-Duser.home=/tmp -e CI=true \\
+            -e TESTCONTAINERS_HOST_OVERRIDE=localhost -e TESTCONTAINERS_RYUK_DISABLED=true \\
+            -e "DUBLIN_BIKES_IT_BUILD_TAG=$IT_BUILD_TAG" \\
+            --entrypoint sh "$MAVEN_IMAGE" -euc "mvn -B -ntp \\
+                -Dmaven.repo.local=/var/cache/maven/repository \\
+                -Daether.syncContext.named.factory=file-lock \\
+                -Daether.syncContext.named.nameMapper=file-gav \\
+                $MVN_CMD"
+        '''
+    }
+}
+
 pipeline {
-    agent {
-        kubernetes {
-            cloud 'kubernetes'
-            // 继承独立的 ci-maven-base 公共模板：统一维护节点选择、跨节点分散和
-            // Maven 反亲和性（每节点最多一个 maven-build，节点忙时排队）；该模板
-            // 不再继承 ci-base。
-            //
-            // 调度规则全部上提的原因：插件的 yaml merge() 只按白名单字段合并，
-            // 子模板 yaml 里的 affinity / topologySpreadConstraints 会被静默丢弃
-            // （PodTemplateUtils.combine 不处理这两个字段，JENKINS-64787），
-            // 因此原先内联的 podAntiAffinity 已删除、由父模板维护才能生效。
-            inheritFrom 'ci-maven-base'
-            // 合并策略很关键：插件默认是「覆盖」，会整体顶掉父模板 spec 里的
-            // 公共调度规则；merge() 按字段合并，父模板规则保留，本流水线再
-            // 叠加自己的容器与卷。
-            yamlMergeStrategy merge()
-            defaultContainer 'maven'
-            // -----------------------------------------------------------------------------
-            // Pod 定义说明：两个业务容器（maven + docker），jnlp 的默认镜像和连接参数由插件补齐。
-            //
-            // maven 容器：编译、单元测试、集成测试、打包（内含 JDK 21 + Maven）。
-            //   - 挂载 Docker socket：集成测试阶段 Testcontainers 通过它创建 PostgreSQL 容器。
-            //   - TESTCONTAINERS_HOST_OVERRIDE：告诉 Testcontainers 用宿主节点 IP 回连它起的容器
-            //     （而非 localhost），因为 Pod 有独立网络命名空间。
-            //   - TESTCONTAINERS_RYUK_DISABLED：关闭 Ryuk 看门狗容器（受限集群拉不起 privileged），
-            //     改由 JVM shutdown hook 清理；被强杀时容器残留由 post { always } 兜底删除。
-            //
-            // docker 容器：构建并推送镜像（内含 docker CLI，通过 socket 指挥宿主节点守护进程）。
-            // -----------------------------------------------------------------------------
-            yaml '''
-apiVersion: v1
-kind: Pod
-metadata:
-  labels:
-    jenkins/label: dublin-bikes-backend-build
-    ci.kaiwen.dev/workload: maven-build
-spec:
-  # 调度规则（nodeSelector、topologySpreadConstraints、podAntiAffinity）不在
-  # 此声明，统一由父模板 ci-maven-base 维护：merge() 会静默丢弃子模板 yaml
-  # 里的 affinity / topologySpreadConstraints（JENKINS-64787），写在子模板无效。
-  # labels 保留：ci.kaiwen.dev/workload 是父模板反亲和 labelSelector 的匹配目标，
-  # 且 labels 属于可正确合并的字段。
-  containers:
-    - name: maven
-      image: maven:3.9-eclipse-temurin-21
-      command:
-        - sleep
-      args:
-        - "9999999"
-      tty: true
-      workingDir: /home/jenkins/agent
-      # 与 eventpulse-backend 的已用预算一致；限制覆盖 Maven 及其测试 JVM。
-      resources:
-        requests:
-          cpu: "500m"
-          memory: 2Gi
-        limits:
-          cpu: "2000m"
-          memory: 4Gi
-      env:
-        # 【调整一】告诉 Testcontainers 该用哪个地址连它起的容器。
-        # Testcontainers 默认假定容器映射到 localhost，但守护进程在宿主节点上，
-        # Pod 有独立的网络命名空间，localhost 是 Pod 自己而非节点。
-        # 用 Downward API 取所在节点的 IP，让 Testcontainers 改用该 IP 回连。
-        - name: TESTCONTAINERS_HOST_OVERRIDE
-          valueFrom:
-            fieldRef:
-              fieldPath: status.hostIP
-        # 【调整二】关闭 Ryuk。Ryuk 需要 --privileged，受限集群通常拉不起来。
-        # 关掉后回退到 JVM shutdown hook 清理；被强杀时由 post { always } 兜底。
-        - name: TESTCONTAINERS_RYUK_DISABLED
-          value: "true"
-      volumeMounts:
-        # Maven 本地仓库（依赖缓存），挂节点本地 hostPath：缓存随节点持久化，
-        # Pod 销毁不丢；与 eventpulse-backend 共用同一份，详见下方 volumes。
-        # 挂 /var/cache/maven/repository 而非镜像默认的 /root/.m2/repository：
-        # 每个 mvn 显式传 -Dmaven.repo.local 指向这里，不依赖镜像的默认用户/
-        # 家目录，将来换镜像（如非 root 变体）也不会悄悄和缓存失联。
-        - mountPath: /var/cache/maven/repository
-          name: maven-repo
-        # 宿主节点的 Docker socket：集成测试阶段 Testcontainers 需要它创建 PostgreSQL 容器。
-        - mountPath: /var/run/docker.sock
-          name: docker-sock
-    - name: docker
-      image: docker:27-cli
-      command:
-        - sleep
-      args:
-        - "9999999"
-      tty: true
-      workingDir: /home/jenkins/agent
-      # 只限制 CLI；经宿主 socket 创建的容器/镜像构建不受此上限约束。
-      resources:
-        requests:
-          cpu: "100m"
-          memory: 128Mi
-        limits:
-          cpu: "500m"
-          memory: 256Mi
-      volumeMounts:
-        - mountPath: /var/run/docker.sock
-          name: docker-sock
-    # 保留插件默认镜像和连接参数，仅补充 Agent 的 request / limit。
-    - name: jnlp
-      resources:
-        requests:
-          cpu: "100m"
-          memory: 256Mi
-        limits:
-          cpu: "500m"
-          memory: 512Mi
-  volumes:
-    # Maven 本地仓库：节点本地 hostPath，与 eventpulse-backend 等所有 Java 流水线
-    # 共用同一路径。相比原先的 NFS PVC（jenkins-maven-cache）：依赖解析和 JAR
-    # 读取不再走 NFS，构建更快；代价是缓存按节点各存一份，新节点首次构建要
-    # 全量下载一次（DirectoryOrCreate 自动建目录）。
-    # 同一节点上并发构建共享此仓库且会并发写，所以每个 mvn 必须带
-    # file-lock + file-gav 跨进程锁参数——与 eventpulse 的约定一致，缺了就可能
-    # 互相踩坏元数据。
-    - name: maven-repo
-      hostPath:
-        path: /var/cache/jenkins/maven/repository
-        type: DirectoryOrCreate
-    - name: docker-sock
-      hostPath:
-        path: /var/run/docker.sock
-'''
-        }
+    // Runs on the persistent Jenkins node labelled `docker-builder` (host Docker, no
+    // Kubernetes Pod). Tools come from images via `docker run`: the workspace is mounted
+    // at the same path, and containers use the agent's uid/gid so cleanWs() can delete
+    // everything they write.
+    agent { label 'docker-builder' }
+
+    options {
+        skipDefaultCheckout()
+        timeout(time: 40, unit: 'MINUTES')
+        timestamps()
+        // Also keeps two deployments of this service from overlapping.
+        disableConcurrentBuilds()
     }
 
     parameters {
@@ -137,12 +53,13 @@ spec:
         string(name: 'CONTAINER_NAME', defaultValue: 'dublin-bikes-backend', description: 'Container name on remote server')
         string(name: 'CONTAINER_CONFIG_FILE', defaultValue: '/opt/dublin-bikes-backend/application-prod.yaml', description: 'Spring application-prod.yaml path on remote server')
         string(name: 'DOCKER_NETWORK', defaultValue: 'dublin-bikes-network', description: 'Docker network for deployment')
-        string(name: 'SSH_KEY_CREDENTIALS_ID', defaultValue: 'server-ssh-key', description: 'Jenkins SSH key credential ID')
+        string(name: 'SSH_KEY_CREDENTIALS_ID', defaultValue: 'hz-ssh-key', description: 'Jenkins SSH key credential ID')
     }
 
     environment {
+        MAVEN_IMAGE = 'maven:3.9-eclipse-temurin-21'
         DOCKER_CREDENTIALS_ID = 'docker-hub-credentials'
-        SERVER_HOST_CREDENTIALS_ID = 'hel-host'
+        SERVER_HOST_CREDENTIALS_ID = 'hz-host'
         CONFIG_FILE_CREDENTIALS_ID = 'dublin-bikes-backend-prod-yaml'
         // 本次构建的唯一标识，用作 Testcontainers 容器的 Docker 标签。
         // 集成测试给它起的每个容器都打上这个标签，post { always } 据此精确清理，
@@ -154,7 +71,10 @@ spec:
     stages {
         stage('1. Pull Code') {
             steps {
-                checkout scm
+                // Without the implicit checkout GIT_COMMIT is not set; the image tag needs it.
+                script {
+                    env.GIT_COMMIT = checkout(scm).GIT_COMMIT
+                }
             }
         }
 
@@ -163,50 +83,37 @@ spec:
                 anyOf {
                     changeset pattern: 'backend/**'
                     triggeredBy 'UserIdCause'
+                    // A branch job's first build has no previous build to diff against, so
+                    // its changeset is empty; run CI instead of silently skipping it.
+                    expression { currentBuild.previousBuild == null }
                 }
             }
             stages {
                 stage('2. Maven Compile') {
                     steps {
-                        container('maven') {
-                            dir('backend') {
-                                sh '''
-                                java -version
-                                mvn -version
-                                mvn -B -ntp -DskipTests compile \
-                                    -Dmaven.repo.local=/var/cache/maven/repository \
-                                    -Daether.syncContext.named.factory=file-lock \
-                                    -Daether.syncContext.named.nameMapper=file-gav
-                                '''
-                            }
+                        dir('backend') {
+                            mvnRun '--version'
+                            mvnRun '-DskipTests compile'
                         }
                     }
                 }
 
                 stage('3. Static Analysis') {
                     steps {
-                        container('maven') {
-                            dir('backend') {
-                                // Checkstyle（源码约定） + SpotBugs（字节码缺陷）静态分析门禁。
-                                //
-                                // 放在测试之前：静态分析只需上一阶段的编译产物，几分钟内
-                                // 给出反馈；风格或低级缺陷没必要等到跑完测试才暴露。
-                                //
-                                // 命令拆解：checkstyle:check 只读源码；spotbugs:check 分析
-                                // compile 阶段产出的 class，超过阈值（Medium）即失败。
-                                // 配置文件（checkstyle.xml / spotbugs-exclude.xml）随代码
-                                // 版本化在 backend/ 目录，路径为工作目录相对路径。
-                                //
-                                // 报告归档：checkstyle-result.xml 与 spotbugsXml.xml 供下载
-                                // 复查（后续阶段无 clean，但归档保证失败时可直接定位）。
-                                sh '''
-                                echo "Running static analysis (Checkstyle + SpotBugs)"
-                                mvn -B -ntp checkstyle:check spotbugs:check \
-                                    -Dmaven.repo.local=/var/cache/maven/repository \
-                                    -Daether.syncContext.named.factory=file-lock \
-                                    -Daether.syncContext.named.nameMapper=file-gav
-                                '''
-                            }
+                        dir('backend') {
+                            // Checkstyle（源码约定） + SpotBugs（字节码缺陷）静态分析门禁。
+                            //
+                            // 放在测试之前：静态分析只需上一阶段的编译产物，几分钟内
+                            // 给出反馈；风格或低级缺陷没必要等到跑完测试才暴露。
+                            //
+                            // 命令拆解：checkstyle:check 只读源码；spotbugs:check 分析
+                            // compile 阶段产出的 class，超过阈值（Medium）即失败。
+                            // 配置文件（checkstyle.xml / spotbugs-exclude.xml）随代码
+                            // 版本化在 backend/ 目录，路径为工作目录相对路径。
+                            //
+                            // 报告归档：checkstyle-result.xml 与 spotbugsXml.xml 供下载
+                            // 复查（后续阶段无 clean，但归档保证失败时可直接定位）。
+                            mvnRun 'checkstyle:check spotbugs:check'
                         }
                     }
                     post {
@@ -218,18 +125,9 @@ spec:
 
                 stage('4. Unit Tests') {
                     steps {
-                        container('maven') {
-                            dir('backend') {
-                                sh '''
-                                echo "Running unit tests (slice tests, no external services)"
-                                mvn -B -ntp test \
-                                    -Dtest='!dev.kaiwen.bikes.it.**' \
-                                    -Dsurefire.failIfNoSpecifiedTests=false \
-                                    -Dmaven.repo.local=/var/cache/maven/repository \
-                                    -Daether.syncContext.named.factory=file-lock \
-                                    -Daether.syncContext.named.nameMapper=file-gav
-                                '''
-                            }
+                        dir('backend') {
+                            // Slice tests, no external services.
+                            mvnRun "test -Dtest='!dev.kaiwen.bikes.it.**' -Dsurefire.failIfNoSpecifiedTests=false"
                         }
                     }
                     post {
@@ -241,22 +139,10 @@ spec:
 
                 stage('5. Integration Tests') {
                     steps {
-                        container('maven') {
-                            dir('backend') {
-                                sh '''
-                                echo "Running REST API integration tests (Testcontainers: PostgreSQL)"
-                                # IntegrationTestBase 读取该变量，给它创建的容器打上本次构建的标签，
-                                # 供 post 阶段做兜底清理。
-                                export DUBLIN_BIKES_IT_BUILD_TAG="$IT_BUILD_TAG"
-                                mvn -B -ntp test \
-                                    -Dspring.profiles.active=it \
-                                    -Dtest='dev.kaiwen.bikes.it.**' \
-                                    -Dsurefire.failIfNoSpecifiedTests=false \
-                                    -Dmaven.repo.local=/var/cache/maven/repository \
-                                    -Daether.syncContext.named.factory=file-lock \
-                                    -Daether.syncContext.named.nameMapper=file-gav
-                                '''
-                            }
+                        dir('backend') {
+                            // Testcontainers: PostgreSQL. IntegrationTestBase labels its containers with
+                            // DUBLIN_BIKES_IT_BUILD_TAG so post { always } can remove leftovers.
+                            mvnRun "test -Dspring.profiles.active=it -Dtest='dev.kaiwen.bikes.it.**' -Dsurefire.failIfNoSpecifiedTests=false"
                         }
                     }
                     post {
@@ -268,18 +154,10 @@ spec:
 
                 stage('6. Code Coverage') {
                     steps {
-                        container('maven') {
-                            dir('backend') {
-                                sh '''
-                                echo "Generating merged JaCoCo report (unit + integration tests)"
-                                # 单元测试和集成测试阶段的 agent 先后写入同一个 target/jacoco.exec（追加模式），
-                                # 这里基于累计数据重新生成一份包含两类测试的完整覆盖率报告。
-                                mvn -B -ntp jacoco:report \
-                                    -Dmaven.repo.local=/var/cache/maven/repository \
-                                    -Daether.syncContext.named.factory=file-lock \
-                                    -Daether.syncContext.named.nameMapper=file-gav
-                                '''
-                            }
+                        dir('backend') {
+                            // 单元测试和集成测试阶段的 agent 先后写入同一个 target/jacoco.exec（追加模式），
+                            // 这里基于累计数据重新生成一份包含两类测试的完整覆盖率报告。
+                            mvnRun 'jacoco:report'
                         }
                         // 归档 HTML 报告到构建产物（任何 Jenkins 都可用）。
                         // 若装了 HTML Publisher 插件，还会在构建页面生成 "JaCoCo Coverage" 标签页直接在线看；
@@ -307,34 +185,37 @@ spec:
                         not { changeRequest() }
                     }
                     steps {
-                        container('docker') {
-                            script {
-                                def branch = (env.BRANCH_NAME ?: env.GIT_BRANCH ?: 'unknown')
-                                    .replaceFirst(/^origin\//, '')
-                                    .replaceAll('/', '-')
-                                def gitHash = (env.GIT_COMMIT ?: '0000000').take(7)
-                                def defaultTag = "${branch}-${gitHash}-j${env.BUILD_NUMBER}"
-                                def finalTag = params.IMAGE_TAG?.trim() ? params.IMAGE_TAG.trim() : defaultTag
-                                env.FULL_IMAGE = "${params.IMAGE_NAME}:${finalTag}"
-                            }
+                        script {
+                            def branch = (env.BRANCH_NAME ?: env.GIT_BRANCH ?: 'unknown')
+                                .replaceFirst(/^origin\//, '')
+                                .replaceAll('/', '-')
+                            def gitHash = (env.GIT_COMMIT ?: '0000000').take(7)
+                            def defaultTag = "${branch}-${gitHash}-j${env.BUILD_NUMBER}"
+                            def finalTag = params.IMAGE_TAG?.trim() ? params.IMAGE_TAG.trim() : defaultTag
+                            env.FULL_IMAGE = "${params.IMAGE_NAME}:${finalTag}"
+                        }
 
-                            withCredentials([
-                                usernamePassword(
-                                    credentialsId: env.DOCKER_CREDENTIALS_ID,
-                                    usernameVariable: 'DOCKER_USER',
-                                    passwordVariable: 'DOCKER_PASS'
-                                )
-                            ]) {
-                                dir('backend') {
-                                    sh '''
-                                    echo "${DOCKER_PASS}" | docker login -u "${DOCKER_USER}" --password-stdin
-                                    docker build -t ${FULL_IMAGE} .
-                                    if [ "${PUSH_IMAGE}" = "true" ] || [ "${DEPLOY_TO_SERVER}" = "true" ]; then
-                                      docker push ${FULL_IMAGE}
-                                    fi
-                                    docker logout || true
-                                    '''
-                                }
+                        withCredentials([
+                            usernamePassword(
+                                credentialsId: env.DOCKER_CREDENTIALS_ID,
+                                usernameVariable: 'DOCKER_USER',
+                                passwordVariable: 'DOCKER_PASS'
+                            )
+                        ]) {
+                            dir('backend') {
+                                sh '''
+                                # The node is persistent: keep the login out of ~/.docker and delete it.
+                                export DOCKER_CONFIG="${WORKSPACE_TMP}/docker-config"
+                                trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+                                mkdir -p "$DOCKER_CONFIG"
+                                echo "${DOCKER_PASS}" | docker login -u "${DOCKER_USER}" --password-stdin
+                                docker build -t ${FULL_IMAGE} .
+                                if [ "${PUSH_IMAGE}" = "true" ] || [ "${DEPLOY_TO_SERVER}" = "true" ]; then
+                                  docker push ${FULL_IMAGE}
+                                fi
+                                # Layers stay in the build cache; the tag is unique to this build.
+                                docker image rm "${FULL_IMAGE}" || true
+                                '''
                             }
                         }
                     }
@@ -357,33 +238,29 @@ spec:
                         DOCKER_NETWORK = "${params.DOCKER_NETWORK}"
                     }
                     steps {
-                        container('docker') {
-                            withCredentials([
-                                string(credentialsId: env.SERVER_HOST_CREDENTIALS_ID, variable: 'SERVER_HOST'),
-                                sshUserPrivateKey(credentialsId: params.SSH_KEY_CREDENTIALS_ID, keyFileVariable: 'SSH_KEY', usernameVariable: 'SSH_USER'),
-                                usernamePassword(credentialsId: env.DOCKER_CREDENTIALS_ID, usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS'),
-                                file(credentialsId: env.CONFIG_FILE_CREDENTIALS_ID, variable: 'CONFIG_FILE')
-                            ]) {
-                                sh '''
-                                if command -v apk >/dev/null 2>&1; then
-                                  apk add --no-cache openssh-client bash
-                                fi
+                        withCredentials([
+                            string(credentialsId: env.SERVER_HOST_CREDENTIALS_ID, variable: 'SERVER_HOST'),
+                            sshUserPrivateKey(credentialsId: params.SSH_KEY_CREDENTIALS_ID, keyFileVariable: 'SSH_KEY', usernameVariable: 'SSH_USER'),
+                            usernamePassword(credentialsId: env.DOCKER_CREDENTIALS_ID, usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS'),
+                            file(credentialsId: env.CONFIG_FILE_CREDENTIALS_ID, variable: 'CONFIG_FILE')
+                        ]) {
+                            sh '''
+                            set +x  # keep encoded credentials out of the log
+                            CONFIG_DIR=$(dirname "${CONTAINER_CONFIG_FILE}")
+                            ssh -i "${SSH_KEY}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new "${SSH_USER}@${SERVER_HOST}" "mkdir -p ${CONFIG_DIR}"
 
-                                CONFIG_DIR=$(dirname "${CONTAINER_CONFIG_FILE}")
-                                ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no "${SSH_USER}@${SERVER_HOST}" "mkdir -p ${CONFIG_DIR}"
+                            scp -i "${SSH_KEY}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new "${CONFIG_FILE}" "${SSH_USER}@${SERVER_HOST}:${CONTAINER_CONFIG_FILE}"
+                            ssh -i "${SSH_KEY}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new "${SSH_USER}@${SERVER_HOST}" "chown 10001:10001 '${CONTAINER_CONFIG_FILE}' 2>/dev/null || true; chmod 0444 '${CONTAINER_CONFIG_FILE}'"
 
-                                scp -i "${SSH_KEY}" -o StrictHostKeyChecking=no "${CONFIG_FILE}" "${SSH_USER}@${SERVER_HOST}:${CONTAINER_CONFIG_FILE}"
-                                ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no "${SSH_USER}@${SERVER_HOST}" "SUDO=\$(command -v sudo >/dev/null 2>&1 && echo sudo || true); \$SUDO chown 10001:10001 '${CONTAINER_CONFIG_FILE}' 2>/dev/null || true; \$SUDO chmod 0444 '${CONTAINER_CONFIG_FILE}'"
+                            PASS_B64=$(printf '%s' "${DOCKER_PASS}" | base64)
+                            USER_B64=$(printf '%s' "${DOCKER_USER}" | base64)
+                            IMAGE_B64=$(printf '%s' "${FULL_IMAGE}" | base64)
+                            NAME_B64=$(printf '%s' "${CONTAINER_NAME}" | base64)
+                            CONFIG_FILE_B64=$(printf '%s' "${CONTAINER_CONFIG_FILE}" | base64)
+                            NETWORK_B64=$(printf '%s' "${DOCKER_NETWORK}" | base64)
 
-                                PASS_B64=$(printf '%s' "${DOCKER_PASS}" | base64)
-                                USER_B64=$(printf '%s' "${DOCKER_USER}" | base64)
-                                IMAGE_B64=$(printf '%s' "${FULL_IMAGE}" | base64)
-                                NAME_B64=$(printf '%s' "${CONTAINER_NAME}" | base64)
-                                CONFIG_FILE_B64=$(printf '%s' "${CONTAINER_CONFIG_FILE}" | base64)
-                                NETWORK_B64=$(printf '%s' "${DOCKER_NETWORK}" | base64)
-
-                                ssh -i "${SSH_KEY}" -o StrictHostKeyChecking=no "${SSH_USER}@${SERVER_HOST}" \
-                                "PASS_B64='${PASS_B64}' USER_B64='${USER_B64}' IMAGE_B64='${IMAGE_B64}' NAME_B64='${NAME_B64}' CONFIG_FILE_B64='${CONFIG_FILE_B64}' NETWORK_B64='${NETWORK_B64}' bash -s" <<'REMOTE'
+                            ssh -i "${SSH_KEY}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new "${SSH_USER}@${SERVER_HOST}" \
+                            "PASS_B64='${PASS_B64}' USER_B64='${USER_B64}' IMAGE_B64='${IMAGE_B64}' NAME_B64='${NAME_B64}' CONFIG_FILE_B64='${CONFIG_FILE_B64}' NETWORK_B64='${NETWORK_B64}' bash -s" <<'REMOTE'
 set -e
 DOCKER_PASS=$(echo "$PASS_B64" | base64 -d)
 DOCKER_USER=$(echo "$USER_B64" | base64 -d)
@@ -406,8 +283,7 @@ docker run -d \
   -v "${CONTAINER_CONFIG_FILE}:/config/application-prod.yaml:ro" \
   "$FULL_IMAGE"
 REMOTE
-                                '''
-                            }
+                            '''
                         }
                     }
                 }
@@ -424,17 +300,15 @@ REMOTE
             // 按本次构建的专属标签精确删除，不会影响同一节点上其他正在进行的构建。
             script {
                 try {
-                    container('docker') {
-                        sh '''
-                            echo "Cleaning up Testcontainers containers for this build (label: $IT_BUILD_TAG)"
-                            stray=$(docker ps -aq --filter "label=dev.kaiwen.it.build=$IT_BUILD_TAG" || true)
-                            if [ -n "$stray" ]; then
-                                docker rm -f $stray || true
-                            else
-                                echo "No stray containers found"
-                            fi
-                        '''
-                    }
+                    sh '''
+                        echo "Cleaning up Testcontainers containers for this build (label: $IT_BUILD_TAG)"
+                        stray=$(docker ps -aq --filter "label=dev.kaiwen.it.build=$IT_BUILD_TAG" || true)
+                        if [ -n "$stray" ]; then
+                            docker rm -f $stray || true
+                        else
+                            echo "No stray containers found"
+                        fi
+                    '''
                 } catch (err) {
                     echo "Testcontainers cleanup skipped: ${err}"
                 }
