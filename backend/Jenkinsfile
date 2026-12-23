@@ -53,13 +53,14 @@ pipeline {
         string(name: 'CONTAINER_NAME', defaultValue: 'dublin-bikes-backend', description: 'Container name on remote server')
         string(name: 'CONTAINER_CONFIG_FILE', defaultValue: '/opt/dublin-bikes-backend/application-prod.yaml', description: 'Spring application-prod.yaml path on remote server')
         string(name: 'DOCKER_NETWORK', defaultValue: 'dublin-bikes-network', description: 'Docker network for deployment')
-        string(name: 'SSH_KEY_CREDENTIALS_ID', defaultValue: 'hz-ssh-key', description: 'Jenkins SSH key credential ID')
     }
 
     environment {
         MAVEN_IMAGE = 'maven:3.9-eclipse-temurin-21'
         DOCKER_CREDENTIALS_ID = 'docker-hub-credentials'
         SERVER_HOST_CREDENTIALS_ID = 'hz-host'
+        // Not a build parameter: Jenkins would reuse the previous build's default after a change.
+        SSH_KEY_CREDENTIALS_ID = 'hz-ssh-key'
         CONFIG_FILE_CREDENTIALS_ID = 'dublin-bikes-backend-prod-yaml'
         // 本次构建的唯一标识，用作 Testcontainers 容器的 Docker 标签。
         // 集成测试给它起的每个容器都打上这个标签，post { always } 据此精确清理，
@@ -240,7 +241,7 @@ pipeline {
                     steps {
                         withCredentials([
                             string(credentialsId: env.SERVER_HOST_CREDENTIALS_ID, variable: 'SERVER_HOST'),
-                            sshUserPrivateKey(credentialsId: params.SSH_KEY_CREDENTIALS_ID, keyFileVariable: 'SSH_KEY', usernameVariable: 'SSH_USER'),
+                            sshUserPrivateKey(credentialsId: env.SSH_KEY_CREDENTIALS_ID, keyFileVariable: 'SSH_KEY', usernameVariable: 'SSH_USER'),
                             usernamePassword(credentialsId: env.DOCKER_CREDENTIALS_ID, usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS'),
                             file(credentialsId: env.CONFIG_FILE_CREDENTIALS_ID, variable: 'CONFIG_FILE')
                         ]) {
