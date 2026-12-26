@@ -48,7 +48,6 @@ public class ChatService {
 
     private final ChatSessionRepository chatSessionRepository;
     private final ChatServiceClient chatServiceClient;
-    private final ChatTitleGenerator chatTitleGenerator;
     private final ChatServiceProperties properties;
     private final ObjectMapper objectMapper;
 
@@ -57,10 +56,6 @@ public class ChatService {
         int userId = currentUserId();
         String sessionId = generateSessionId(userId, chatId);
         ensureSession(sessionId, userId);
-
-        boolean needsTitle = chatSessionRepository.findById(sessionId)
-                .map(s -> s.getTitle() == null)
-                .orElse(false);
 
         String jsonBody;
         try {
@@ -132,10 +127,9 @@ public class ChatService {
                                 }
                             }
                         }
+                        // chat-service emits session title frames inside the SSE stream and
+                        // persists them before [DONE]; no separate post-stream title job needed.
                         finishEmitter(emitter, streamStarted.get(), null);
-                        if (needsTitle && streamStarted.get()) {
-                            chatTitleGenerator.generate(sessionId, message);
-                        }
                     } catch (Exception e) {
                         log.error("chat stream relay failed", e);
                         finishEmitter(emitter, streamStarted.get(), streamStarted.get() ? null : e);

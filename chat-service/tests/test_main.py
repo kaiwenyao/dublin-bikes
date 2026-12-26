@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from main import (
     ASSISTANT_GREETING,
     LOCATION_MISSING_INSTRUCTIONS,
+    TITLE_MAX_LEN,
     TOOL_CALLING_INSTRUCTIONS,
     ChatRequest,
     HealthReply,
@@ -26,6 +27,8 @@ from main import (
     TitleReply,
     get_nearest_station_availability,
     _build_messages,
+    _clean_title,
+    _fallback_title,
     _map_messages,
     _psycopg_conninfo,
     app,
@@ -34,6 +37,13 @@ from main import (
 
 client = TestClient(app)
 client_no_raise = TestClient(app, raise_server_exceptions=False)
+
+
+@pytest.fixture(autouse=True)
+def mock_save_session_title():
+    """Keep stream unit tests off real Postgres for title persistence."""
+    with patch("main._save_session_title") as mock:
+        yield mock
 
 
 @pytest.fixture(autouse=True)
@@ -623,3 +633,102 @@ def test_chat_stream_suppresses_tool_round_content(
     ai = mem.add_message.call_args_list[1][0][0]
     assert isinstance(ai, AIMessage)
     assert ai.content == "Nearest station has bikes."
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ('  "Bike routes near Trinity"  ', "Bike routes near Trinity"),
+        ("Title: Dublin airport cycling route.", "Dublin airport cycling route"),
+        ("**Station availability** \nHere is an explanation.", "Station availability"),
+        ("标题：都柏林天气查询。", "都柏林天气查询"),
+        ("## Bikes near Grand Canal Dock!", "Bikes near Grand Canal Dock"),
+        ("   ", "Nearest bikes at Trinity College"),
+    ],
+)
+def test_clean_title_strips_noise_and_falls_back(raw, expected):
+    assert _clean_title(raw, "Nearest bikes at Trinity College") == expected
+
+
+def test_clean_title_truncates_long_titles_within_column_limit():
+    cleaned = _clean_title(
+        "Comparing weekend bike availability and walking distances between "
+        "Trinity College Dublin and Phoenix Park after the morning rain shower",
+        "fallback",
+    )
+    assert len(cleaned) <= TITLE_MAX_LEN
+    assert cleaned.endswith("…")
+
+
+def test_fallback_title_compacts_whitespace_and_truncates():
+    assert _fallback_title("  Hello\n   world  ") == "Hello world"
+    long_title = _fallback_title("word " * 30)
+    assert len(long_title) <= 40
+    assert long_title.endswith("…")
+
+
+def test_clean_title_rejects_assistant_refusals_and_uses_user_message_fallback():
+    raw = "I don't have access to real-time weather data, so I can't give you the exact forecast"
+    assert _clean_title(
+        raw, "Is Dublin weather good for cycling this weekend?"
+    ) == _fallback_title("Is Dublin weather good for cycling this weekend?")
+    assert _clean_title("抱歉，我无法获取天气数据", "都柏林周末骑行天气") == "都柏林周末骑行天气"
+
+
+@patch("main._ensure_session_row")
+@patch("main._generate_title_sync", side_effect=RuntimeError("title llm down"))
+@patch("main._memory")
+@patch("main._llm")
+@patch("main._require_runtime", return_value=_configured_settings())
+def test_chat_stream_emits_title_before_done_and_uses_fallback_on_error(
+    _mock_runtime,
+    mock_llm,
+    mock_memory,
+    _mock_title_sync,
+    _mock_ensure_session,
+    mock_save_session_title,
+):
+    import json as _json
+
+    mem = MagicMock()
+    mem.messages = []
+    mock_memory.return_value = mem
+    _mock_streaming_llm(
+        mock_llm,
+        [AIMessageChunk(content="Hello "), AIMessageChunk(content="there")],
+    )
+
+    with client.stream(
+        "POST",
+        "/chat/stream",
+        json={
+            "session_id": "sess-title-1",
+            "user_id": 42,
+            "message": "Where can I rent a bike near Trinity College?",
+        },
+    ) as response:
+        assert response.status_code == 200
+        events = [
+            raw if raw == "[DONE]" else _json.loads(raw)
+            for raw in (
+                line.removeprefix("data:").strip()
+                for line in response.iter_lines()
+                if line.startswith("data:")
+            )
+        ]
+
+    title_events = [e for e in events if isinstance(e, dict) and "title" in e]
+    assert len(title_events) == 1
+    assert title_events[0] == {
+        "session_id": "sess-title-1",
+        "title": "Where can I rent a bike near Trinity…",
+    }
+    # Title frame and DB write both happen before the terminal [DONE] marker.
+    payload_indices = [i for i, e in enumerate(events) if isinstance(e, dict) and "title" in e]
+    done_index = events.index("[DONE]")
+    assert payload_indices[0] < done_index
+    mock_save_session_title.assert_called_once()
+    assert mock_save_session_title.call_args[0][:2] == (
+        "sess-title-1",
+        "Where can I rent a bike near Trinity…",
+    )

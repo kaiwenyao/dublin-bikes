@@ -3,17 +3,17 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
 const markdownComponents: Components = {
-  p: ({ children }) => <p className="mb-2 last:mb-0">{children}</p>,
-  strong: ({ children }) => <strong className="font-semibold">{children}</strong>,
+  p: ({ children }) => <p className="mb-3 leading-7 last:mb-0">{children}</p>,
+  strong: ({ children }) => <strong className="font-semibold text-slate-900">{children}</strong>,
   em: ({ children }) => <em className="italic">{children}</em>,
-  h1: ({ children }) => <h1 className="mb-2 text-base font-semibold last:mb-0">{children}</h1>,
-  h2: ({ children }) => <h2 className="mb-2 text-sm font-semibold last:mb-0">{children}</h2>,
-  h3: ({ children }) => <h3 className="mb-2 text-sm font-semibold last:mb-0">{children}</h3>,
-  ul: ({ children }) => <ul className="my-2 ml-4 list-disc space-y-1 last:mb-0">{children}</ul>,
-  ol: ({ children }) => <ol className="my-2 ml-4 list-decimal space-y-1 last:mb-0">{children}</ol>,
-  li: ({ children }) => <li>{children}</li>,
+  h1: ({ children }) => <h3 className="mt-5 mb-2 text-base font-semibold text-slate-900 first:mt-0 last:mb-0">{children}</h3>,
+  h2: ({ children }) => <h3 className="mt-4 mb-2 text-base font-semibold text-slate-900 first:mt-0 last:mb-0">{children}</h3>,
+  h3: ({ children }) => <h3 className="mt-4 mb-1.5 text-sm font-semibold text-slate-900 first:mt-0 last:mb-0">{children}</h3>,
+  ul: ({ children }) => <ul className="my-2 ml-5 list-disc space-y-1 marker:text-[#007EA7] last:mb-0">{children}</ul>,
+  ol: ({ children }) => <ol className="my-2 ml-5 list-decimal space-y-1 marker:text-slate-500 last:mb-0">{children}</ol>,
+  li: ({ children }) => <li className="pl-0.5 leading-7">{children}</li>,
   blockquote: ({ children }) => (
-    <blockquote className="my-2 border-l-2 border-primary/30 pl-3 text-muted-foreground last:mb-0">
+    <blockquote className="my-3 border-l-2 border-[#00A8E8]/50 pl-3.5 text-slate-600 last:mb-0">
       {children}
     </blockquote>
   ),
@@ -22,7 +22,7 @@ const markdownComponents: Components = {
       href={href}
       target="_blank"
       rel="noopener noreferrer"
-      className="text-[#00A8E8] underline hover:text-[#007EA7]"
+      className="font-medium text-[#007EA7] underline underline-offset-2 hover:text-[#003459]"
     >
       {children}
     </a>
@@ -33,25 +33,25 @@ const markdownComponents: Components = {
       return <code className={`font-mono text-xs ${className ?? ''}`}>{children}</code>
     }
     return (
-      <code className="rounded bg-muted/60 px-1 py-0.5 font-mono text-[0.85em]">{children}</code>
+      <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[0.85em] text-slate-800">{children}</code>
     )
   },
   pre: ({ children }) => (
-    <pre className="my-2 overflow-x-auto rounded-lg border border-border bg-muted/50 p-3 font-mono text-xs last:mb-0">
+    <pre className="my-3 overflow-x-auto rounded-xl border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs leading-6 last:mb-0">
       {children}
     </pre>
   ),
   table: ({ children }) => (
-    <div className="my-2 overflow-x-auto last:mb-0">
+    <div className="my-3 overflow-x-auto rounded-xl border border-slate-200 last:mb-0">
       <table className="w-full border-collapse text-xs">{children}</table>
     </div>
   ),
-  thead: ({ children }) => <thead className="bg-muted/50">{children}</thead>,
+  thead: ({ children }) => <thead className="bg-slate-50 text-slate-700">{children}</thead>,
   th: ({ children }) => (
-    <th className="border border-border px-2 py-1 text-left font-semibold">{children}</th>
+    <th className="border-b border-slate-200 px-3 py-2 text-left font-semibold">{children}</th>
   ),
-  td: ({ children }) => <td className="border border-border px-2 py-1">{children}</td>,
-  hr: () => <hr className="my-3 border-border" />,
+  td: ({ children }) => <td className="border-b border-slate-100 px-3 py-2 last:border-b-0">{children}</td>,
+  hr: () => <hr className="my-4 border-slate-200" />,
 }
 
 interface ChatMessageContentProps {
@@ -64,7 +64,7 @@ export function ChatMessageContent({ content }: ChatMessageContentProps) {
   }
 
   return (
-    <div className="text-sm leading-relaxed break-words text-foreground [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
+    <div className="text-sm leading-7 break-words text-slate-800 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
         {content}
       </ReactMarkdown>

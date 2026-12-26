@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import re
 import threading
 from contextlib import AbstractContextManager
 from functools import lru_cache
@@ -58,6 +60,54 @@ LOCATION_MISSING_INSTRUCTIONS = (
     "nearby or nearest stations, ask them to enable location sharing in "
     "the app instead of guessing."
 )
+TITLE_SYSTEM_PROMPT = (
+    "Your ONLY job is to write short topic titles for chat messages. NEVER answer "
+    "the user's question and NEVER speak as an assistant. Match the exact language "
+    "of the user's latest message: English input → English title, 中文输入 → 中文标题. "
+    "Length: 3-8 words for English, or 6-18 characters for Chinese. Output ONLY the "
+    "title text: no quotes, no markdown, no 'Title:' prefix, no trailing punctuation."
+)
+TITLE_FEWSHOT_EN: list[BaseMessage] = [
+    HumanMessage(content="Find the nearest bike station to Trinity College"),
+    AIMessage(content="Bikes near Trinity College"),
+    HumanMessage(content="Suggest a scenic cycling route along the River Liffey"),
+    AIMessage(content="Scenic cycling along River Liffey"),
+]
+TITLE_FEWSHOT_ZH: list[BaseMessage] = [
+    HumanMessage(content="都柏林机场附近现在有哪些共享单车站点？"),
+    AIMessage(content="都柏林机场周边单车点"),
+    HumanMessage(content="帮我规划一条从圣三一学院到凤凰公园的骑行路线"),
+    AIMessage(content="圣三一学院到凤凰公园骑行路线"),
+]
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+TITLE_TIMEOUT_S = 20.0
+TITLE_MAX_LEN = 80
+_FALLBACK_TITLE_MAX_LEN = 40
+_TITLE_PREFIX_RE = re.compile(r"^(?:title|标题)\s*[:：]\s*", re.IGNORECASE)
+_ANSWER_LIKE_PREFIXES = (
+    "i am ",
+    "i'm ",
+    "i'd ",
+    "i will ",
+    "i can ",
+    "i can't ",
+    "i cannot ",
+    "i don't ",
+    "sorry",
+    "as an ai",
+    "sure!",
+    "sure,",
+    "here is ",
+    "here's ",
+    "很抱歉",
+    "抱歉",
+    "对不起",
+    "我无法",
+    "我不能",
+    "我没有",
+    "当然可以",
+)
+_TRAILING_PUNCT = " .。,，、:：;；!?！？"
 
 tools = [
     {
@@ -123,7 +173,7 @@ class ChatRequest(BaseModel):
 
 
 class TitleRequest(BaseModel):
-    message: str
+    message: str = Field(..., max_length=4000)
 
 
 class TitleReply(BaseModel):
@@ -203,22 +253,30 @@ def _db_connection(db_url: str) -> AbstractContextManager[Connection[Any]]:
     return _db_pool(db_url).connection()
 
 
-def _ensure_session_row(session_id: str, user_id: int, settings: Settings) -> None:
+def _ensure_session_row(
+    session_id: str,
+    user_id: int,
+    settings: Settings,
+    initial_title: str | None = None,
+) -> None:
     """Upsert sessions row so message_store FK (V2 migration) is satisfied.
 
     Spring normally owns this table; when testing chat-service directly (e.g. Postman),
     we still need a parent session row before LangChain writes to message_store.
+    New rows get an immediate fallback title so the sidebar never shows 'Untitled'
+    while the LLM title is still generating; existing titles are never overwritten.
     """
     with _db_connection(settings.chat_db_url) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
                 INSERT INTO sessions (id, user_id, title, created_at, updated_at)
-                VALUES (%s, %s, NULL, NOW() AT TIME ZONE 'UTC', NOW() AT TIME ZONE 'UTC')
+                VALUES (%s, %s, %s, NOW() AT TIME ZONE 'UTC', NOW() AT TIME ZONE 'UTC')
                 ON CONFLICT (id) DO UPDATE
-                    SET updated_at = NOW() AT TIME ZONE 'UTC'
+                    SET title = COALESCE(sessions.title, EXCLUDED.title),
+                        updated_at = NOW() AT TIME ZONE 'UTC'
                 """,
-                (session_id, user_id),
+                (session_id, user_id, initial_title),
             )
         # No explicit commit: pool.connection() commits on clean context exit.
 
@@ -254,6 +312,7 @@ def _llm(streaming: bool) -> ChatOpenAI:
         api_key=settings.deepseek_api_key,
         base_url=settings.deepseek_base_url,
         streaming=streaming,
+        temperature=0.7 if streaming else 0.2,
     )
 
 
@@ -465,6 +524,95 @@ async def _append_tool_messages(
     return bool(tool_calls)
 
 
+def _message_text(content: Any) -> str:
+    """Extract plain text from str or OpenAI-style content-block lists."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+        return "".join(parts)
+    return ""
+
+
+def _truncate_title(text: str, max_len: int) -> str:
+    text = text.rstrip(_TRAILING_PUNCT)
+    if len(text) <= max_len:
+        return text
+    prefix = text[:max_len]
+    space = prefix.rfind(" ")
+    # Break at a word boundary for space-separated scripts, else hard-cut (CJK).
+    cut = prefix[:space] if space >= max_len // 2 else text[: max_len - 1]
+    return cut.rstrip(_TRAILING_PUNCT) + "…"
+
+
+def _fallback_title(message: str) -> str:
+    compact = " ".join(message.split()).strip()
+    if not compact:
+        return "New conversation"
+    return _truncate_title(compact, _FALLBACK_TITLE_MAX_LEN)
+
+
+def _clean_title(raw: str, fallback_source: str) -> str:
+    lines = [line.strip() for line in (raw or "").splitlines() if line.strip()]
+    candidate = lines[0] if lines else ""
+    candidate = _TITLE_PREFIX_RE.sub("", candidate)
+    candidate = candidate.strip().lstrip("#").strip()
+    candidate = candidate.strip("*_`\"'“”‘’").strip()
+    candidate = " ".join(candidate.split()).strip(_TRAILING_PUNCT).strip("\"'“”‘’").strip()
+    lowered = candidate.lower()
+    if not candidate or lowered.startswith(_ANSWER_LIKE_PREFIXES):
+        # Models occasionally answer the question instead of titling it; never
+        # show an assistant refusal as the conversation title.
+        return _fallback_title(fallback_source)
+    return _truncate_title(candidate, TITLE_MAX_LEN)
+
+
+def _generate_title_sync(message: str, settings: Settings) -> str:
+    fallback = _fallback_title(message)
+    try:
+        out = _llm(streaming=False).invoke(
+            [
+                SystemMessage(content=TITLE_SYSTEM_PROMPT),
+                *(TITLE_FEWSHOT_ZH if _CJK_RE.search(message) else TITLE_FEWSHOT_EN),
+                HumanMessage(content=message[:1000]),
+            ]
+        )
+        return _clean_title(_message_text(getattr(out, "content", "")), message)
+    except Exception as exc:
+        logger.warning("LLM title generation failed, using fallback title: %s", exc)
+        return fallback
+
+
+async def _generate_title_async(message: str, settings: Settings) -> str:
+    fallback = _fallback_title(message)
+    try:
+        return await asyncio.wait_for(
+            run_in_threadpool(_generate_title_sync, message, settings),
+            timeout=TITLE_TIMEOUT_S,
+        )
+    except Exception as exc:
+        logger.warning("title task failed or timed out, using fallback title: %s", exc)
+        return fallback
+
+
+def _save_session_title(session_id: str, title: str, settings: Settings) -> None:
+    with _db_connection(settings.chat_db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE sessions
+                SET title = %(title)s, updated_at = NOW() AT TIME ZONE 'UTC'
+                WHERE id = %(session_id)s
+                """,
+                {"title": title[:TITLE_MAX_LEN], "session_id": session_id},
+            )
+
+
 @app.get("/health", response_model=HealthReply)
 def health() -> HealthReply:
     settings = get_settings()
@@ -474,7 +622,9 @@ def health() -> HealthReply:
 @app.post("/chat/stream")
 async def chat_stream(req: ChatRequest) -> EventSourceResponse:
     settings = _require_runtime()
-    await run_in_threadpool(_ensure_session_row, req.session_id, req.user_id, settings)
+    await run_in_threadpool(
+        _ensure_session_row, req.session_id, req.user_id, settings, _fallback_title(req.message)
+    )
     mem = await run_in_threadpool(_memory, req.session_id, settings)
     pending = HumanMessage(content=req.message)
 
@@ -482,6 +632,27 @@ async def chat_stream(req: ChatRequest) -> EventSourceResponse:
         chunks: list[str] = []
         persisted = False
         human_persisted = False
+        title_emitted = False
+        title_task = asyncio.create_task(_generate_title_async(req.message, settings))
+
+        async def next_title_event(force: bool = False) -> dict[str, str] | None:
+            nonlocal title_emitted
+            if title_emitted or (not force and not title_task.done()):
+                return None
+            title = await title_task
+            title_emitted = True
+            try:
+                await run_in_threadpool(_save_session_title, req.session_id, title, settings)
+            except Exception as exc:
+                logger.warning("failed to persist title for %s: %s", req.session_id, exc)
+            # Default SSE event type carrying JSON so Spring's data-line relay
+            # forwards it unchanged and the client can distinguish it from {"content"}.
+            return {
+                "data": json.dumps(
+                    {"session_id": req.session_id, "title": title}, ensure_ascii=False
+                )
+            }
+
         try:
             history = await _load_history(mem)
             messages = _build_messages(req, mem, pending, history)
@@ -494,12 +665,15 @@ async def chat_stream(req: ChatRequest) -> EventSourceResponse:
                 round_pieces: list[str] = []
                 async for chunk in llm_with_tools.astream(messages):
                     assistant_message = chunk if assistant_message is None else assistant_message + chunk
-                    piece = chunk.content if isinstance(chunk.content, str) else json.dumps(chunk.content)
+                    piece = _message_text(chunk.content)
                     if piece and buffer_round_output:
                         round_pieces.append(piece)
                     elif piece:
                         chunks.append(piece)
                         yield {"data": json.dumps({"content": piece})}
+                    title_event = await next_title_event()
+                    if title_event is not None:
+                        yield title_event
 
                 if assistant_message is None:
                     break
@@ -519,11 +693,18 @@ async def chat_stream(req: ChatRequest) -> EventSourceResponse:
             human_persisted = True
             await _add_message(mem, AIMessage(content="".join(chunks)))
             persisted = True
+            # Title is committed to DB before [DONE], so any post-stream session
+            # refresh on the client already reads the generated title.
+            title_event = await next_title_event(force=True)
+            if title_event is not None:
+                yield title_event
             yield {"data": "[DONE]"}
         except Exception:
             logger.exception("chat stream failed for session_id=%s", req.session_id)
             raise
         finally:
+            if not title_task.done():
+                title_task.cancel()
             if chunks and not persisted:
                 try:
                     # The human message may already be stored; re-adding it would
@@ -542,16 +723,8 @@ async def chat_stream(req: ChatRequest) -> EventSourceResponse:
 
 @app.post("/chat/title", response_model=TitleReply)
 def chat_title(req: TitleRequest) -> TitleReply:
-    _require_runtime()
-    snippet = req.message[:200]
-    prompt = (
-        "Summarize the topic of this sentence in 6 words or less, "
-        "output only the title without punctuation: "
-        + snippet
-    )
-    out = _llm(streaming=False).invoke([HumanMessage(content=prompt)])
-    title = (out.content or "").strip()[:50]
-    return TitleReply(title=title)
+    settings = _require_runtime()
+    return TitleReply(title=_generate_title_sync(req.message, settings))
 
 
 @app.get("/sessions/{session_id}/messages", response_model=list[MessageItem])

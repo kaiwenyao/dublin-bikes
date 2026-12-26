@@ -128,6 +128,10 @@ const createServer = () =>
         response.end()
         return
       }
+      if (state.customStreamBody) {
+        response.end(state.customStreamBody)
+        return
+      }
       response.end('data: {"content":"verified"}\n\ndata: [DONE]\n\n')
       return
     }
@@ -201,6 +205,7 @@ beforeEach(() => {
   state.refreshDelayMs = 0
   state.truncateNextStream = false
   state.lastStreamBody = null
+  state.customStreamBody = null
   validAccessToken = fakeJwt()
   refreshToken = 'refresh-token'
   window.localStorage.clear()
@@ -365,4 +370,65 @@ test('shares one refresh across concurrent chat stream handshake 401s', async ()
   assert.equal(state.streamRequests, 4)
   assert.match(first, /verified/)
   assert.match(second, /verified/)
+})
+
+test('routes title frames to onTitle and keeps them out of message content', async () => {
+  window.localStorage.setItem('access_token', validAccessToken)
+  state.customStreamBody = [
+    'data: {"session_id":"user_1_chat_a","title":"Bikes near Trinity"}',
+    '',
+    'data: {"content":"Station 1 has 12 bikes."}',
+    '',
+    'data: {"content":" {\"title\":\"inner\"}"}',
+    '',
+    'data: [DONE]',
+    '',
+    '',
+  ].join('\n')
+
+  let content = ''
+  let doneCount = 0
+  const titles = []
+
+  await chatStreamAPI({
+    chat_id: 'a',
+    message: 'bikes?',
+    onMessage(chunk) {
+      content += chunk
+    },
+    onTitle(title, sessionId) {
+      titles.push({ title, sessionId })
+    },
+    onDone() {
+      doneCount += 1
+    },
+  })
+
+  assert.deepEqual(titles, [{ title: 'Bikes near Trinity', sessionId: 'user_1_chat_a' }])
+  assert.match(content, /Station 1 has 12 bikes\./)
+  assert.doesNotMatch(content, /Bikes near Trinity[^ ]/)
+  assert.equal(doneCount, 1)
+})
+
+test('keeps assistant content frames with a title field in message stream', async () => {
+  window.localStorage.setItem('access_token', validAccessToken)
+  state.customStreamBody =
+    'data: {"content":"plain text","title":"not a session frame"}\n\ndata: [DONE]\n\n'
+
+  let received = ''
+  const titles = []
+
+  await chatStreamAPI({
+    chat_id: 'b',
+    message: 'hi',
+    onMessage(chunk) {
+      if (chunk !== '[DONE]') received += chunk
+    },
+    onTitle(title) {
+      titles.push(title)
+    },
+  })
+
+  assert.equal(received, '{"content":"plain text","title":"not a session frame"}')
+  assert.deepEqual(titles, [])
 })

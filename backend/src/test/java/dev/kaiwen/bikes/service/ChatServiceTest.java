@@ -4,7 +4,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -49,7 +48,6 @@ class ChatServiceTest {
 
     @Mock private ChatSessionRepository chatSessionRepository;
     @Mock private ChatServiceClient chatServiceClient;
-    @Mock private ChatTitleGenerator chatTitleGenerator;
 
     @InjectMocks private ChatService chatService;
 
@@ -240,7 +238,7 @@ class ChatServiceTest {
     }
 
     @Test
-    void chatStream_upstream5xx_completesWithErrorAndSkipsTitle() throws Exception {
+    void chatStream_upstream5xx_completesWithError() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
         server.createContext(
                 "/chat/stream",
@@ -271,19 +269,21 @@ class ChatServiceTest {
             assertThat(emitter.error.get()).isInstanceOf(BusinessException.class);
             BusinessException be = (BusinessException) emitter.error.get();
             assertThat(be.getStatus()).isEqualTo(502);
-            verify(chatTitleGenerator, never()).generate(any(), any());
         } finally {
             server.stop(0);
         }
     }
 
     @Test
-    void chatStream_upstream2xx_forwardsSseAndTriggersTitle() throws Exception {
+    void chatStream_upstream2xx_forwardsContentTitleAndDoneFrames() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
         server.createContext(
                 "/chat/stream",
                 exchange -> {
-                    String sse = "data: {\"content\":\"hi\"}\n\ndata: [DONE]\n\n";
+                    String sse =
+                            "data: {\"content\":\"hi\"}\n\n"
+                                    + "data: {\"session_id\":\"user_1_chat_default\",\"title\":\"Bike routes\"}\n\n"
+                                    + "data: [DONE]\n\n";
                     byte[] body = sse.getBytes(StandardCharsets.UTF_8);
                     exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
                     exchange.sendResponseHeaders(200, body.length);
@@ -311,7 +311,7 @@ class ChatServiceTest {
 
             assertThat(emitter.awaitDone(5, TimeUnit.SECONDS)).isTrue();
             assertThat(emitter.error.get()).isNull();
-            verify(chatTitleGenerator, timeout(5000)).generate("user_1_chat_default", "hello");
+            assertThat(emitter.sentCount.get()).isEqualTo(3);
         } finally {
             server.stop(0);
         }
