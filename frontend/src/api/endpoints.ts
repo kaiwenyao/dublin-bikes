@@ -31,5 +31,6 @@ export const WEATHER_ENDPOINTS = {
 /** Chat module interface paths */
 export const CHAT_ENDPOINTS = {
   stream: `${CHAT_API_PREFIX}/stream`,
+  cancel: `${CHAT_API_PREFIX}/cancel`,
   sessions: `${CHAT_API_PREFIX}/sessions`,
 } as const

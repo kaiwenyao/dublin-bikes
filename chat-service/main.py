@@ -181,6 +181,14 @@ class TitleReply(BaseModel):
     title: str
 
 
+class CancelRequest(BaseModel):
+    session_id: str = Field(..., max_length=64)
+
+
+class CancelReply(BaseModel):
+    cancelled: bool
+
+
 class HealthReply(BaseModel):
     status: str
     configured: bool
@@ -608,17 +616,43 @@ async def _generate_title_async(message: str, settings: Settings) -> str:
         return fallback
 
 
-def _save_session_title(session_id: str, title: str, settings: Settings) -> None:
+def _save_session_title(
+    session_id: str,
+    title: str,
+    settings: Settings,
+    touch_updated_at: bool = True,
+) -> None:
+    set_clause = (
+        "title = %(title)s, updated_at = NOW() AT TIME ZONE 'UTC'"
+        if touch_updated_at
+        else "title = %(title)s"
+    )
     with _db_connection(settings.chat_db_url) as conn:
         with conn.cursor() as cur:
             cur.execute(
-                """
+                f"""
                 UPDATE sessions
-                SET title = %(title)s, updated_at = NOW() AT TIME ZONE 'UTC'
+                SET {set_clause}
                 WHERE id = %(session_id)s
                 """,
                 {"title": title[:TITLE_MAX_LEN], "session_id": session_id},
             )
+
+
+_background_title_tasks: set[asyncio.Task] = set()
+
+
+async def _save_title_after_disconnect(
+    title_task: asyncio.Task[str], session_id: str, settings: Settings
+) -> None:
+    """Keep generating/persisting the LLM title after the user stops or leaves."""
+    try:
+        title = await title_task
+        await run_in_threadpool(
+            _save_session_title, session_id, title, settings, False
+        )
+    except Exception as exc:
+        logger.warning("failed to save title after disconnect for %s: %s", session_id, exc)
 
 
 @app.get("/health", response_model=HealthReply)
@@ -627,119 +661,176 @@ def health() -> HealthReply:
     return HealthReply(status="ok", configured=settings.is_configured)
 
 
+class _GenerationRun:
+    """One server-side LLM run per session, independent of SSE connections."""
+
+    def __init__(self) -> None:
+        self.subscribers: set[asyncio.Queue[dict[str, str] | None]] = set()
+        self.task: asyncio.Task[None] | None = None
+        self.cancel_requested = False
+
+
+_active_runs: dict[str, _GenerationRun] = {}
+
+
+def _push_to_subscribers(run: _GenerationRun, item: dict[str, str] | None) -> None:
+    for sub_q in list(run.subscribers):
+        sub_q.put_nowait(item)
+
+
+async def _run_generation(
+    req: ChatRequest,
+    settings: Settings,
+    mem: SQLChatMessageHistory,
+    pending: HumanMessage,
+    run: _GenerationRun,
+) -> None:
+    """Execute a full turn to completion and persist to DB, even if every client
+    disconnects. Only an explicit /chat/cancel stops this task."""
+    chunks: list[str] = []
+    persisted = False
+    human_persisted = False
+    title_emitted = False
+    title_task = asyncio.create_task(_generate_title_async(req.message, settings))
+
+    def push_event(payload: dict[str, Any]) -> None:
+        _push_to_subscribers(run, {"data": json.dumps(payload, ensure_ascii=False)})
+
+    async def emit_title_if_ready(force: bool = False) -> None:
+        nonlocal title_emitted
+        if title_emitted or (not force and not title_task.done()):
+            return
+        title = await title_task
+        title_emitted = True
+        try:
+            await run_in_threadpool(_save_session_title, req.session_id, title, settings)
+        except Exception as exc:
+            logger.warning("failed to persist title for %s: %s", req.session_id, exc)
+        push_event({"session_id": req.session_id, "title": title})
+
+    try:
+        # Persist the user's turn up-front so a refresh mid-reply already finds it
+        # in history and can see the reply appear once generation finishes.
+        history = await _load_history(mem)
+        await _add_message(mem, pending)
+        human_persisted = True
+        messages = _build_messages(req, mem, pending, history)
+        llm_with_tools = _llm(streaming=True).bind(tools=tools)
+        has_tool_observation = False
+
+        for _ in range(MAX_TOOL_STEPS):
+            assistant_message = None
+            buffer_round_output = req.location is not None and not has_tool_observation
+            round_pieces: list[str] = []
+            async for chunk in llm_with_tools.astream(messages):
+                assistant_message = chunk if assistant_message is None else assistant_message + chunk
+                piece = _message_text(chunk.content)
+                if piece and buffer_round_output:
+                    round_pieces.append(piece)
+                elif piece:
+                    chunks.append(piece)
+                    push_event({"content": piece})
+                await emit_title_if_ready()
+
+            if assistant_message is None:
+                break
+
+            tool_calls = _record_assistant_turn(messages, assistant_message)
+            if not tool_calls:
+                for piece in round_pieces:
+                    chunks.append(piece)
+                    push_event({"content": piece})
+                break
+            has_tool_observation = (
+                await _append_tool_messages(messages, tool_calls, req, settings)
+                or has_tool_observation
+            )
+
+        await _add_message(mem, AIMessage(content="".join(chunks)))
+        persisted = True
+        # Full reply and title are in Postgres before [DONE].
+        await emit_title_if_ready(force=True)
+        _push_to_subscribers(run, {"data": "[DONE]"})
+    except asyncio.CancelledError:
+        # Reached ONLY via POST /chat/cancel (explicit Stop). Synchronous writes
+        # below contain no awaits, so cancellation cannot interrupt the DB commit.
+        logger.warning(
+            "chat generation stopped by user (session_id=%s, partial_chars=%d)",
+            req.session_id,
+            sum(len(c) for c in chunks),
+        )
+        try:
+            if not human_persisted:
+                mem.add_message(pending)
+                human_persisted = True
+            if chunks and not persisted:
+                mem.add_message(AIMessage(content="".join(chunks)))
+                persisted = True
+        except Exception:
+            logger.exception("failed to persist stopped reply for %s", req.session_id)
+        if not title_emitted and not title_task.done():
+            bg_task = asyncio.create_task(
+                _save_title_after_disconnect(title_task, req.session_id, settings)
+            )
+            _background_title_tasks.add(bg_task)
+            bg_task.add_done_callback(_background_title_tasks.discard)
+        _push_to_subscribers(run, {"data": "[DONE]"})
+    except Exception:
+        logger.exception("chat generation failed for session_id=%s", req.session_id)
+    finally:
+        if not title_task.done() and not run.cancel_requested:
+            title_task.cancel()
+        if _active_runs.get(req.session_id) is run:
+            _active_runs.pop(req.session_id, None)
+        # Sentinel tells live SSE consumers to close cleanly (even on producer error).
+        _push_to_subscribers(run, None)
+
+
 @app.post("/chat/stream")
 async def chat_stream(req: ChatRequest) -> EventSourceResponse:
     settings = _require_runtime()
-    await run_in_threadpool(
-        _ensure_session_row, req.session_id, req.user_id, settings, _fallback_title(req.message)
-    )
-    mem = await run_in_threadpool(_memory, req.session_id, settings)
-    pending = HumanMessage(content=req.message)
+    run = _active_runs.get(req.session_id)
+    if run is None or run.task is None or run.task.done():
+        await run_in_threadpool(
+            _ensure_session_row,
+            req.session_id,
+            req.user_id,
+            settings,
+            _fallback_title(req.message),
+        )
+        mem = await run_in_threadpool(_memory, req.session_id, settings)
+        run = _GenerationRun()
+        _active_runs[req.session_id] = run
+        run.task = asyncio.create_task(
+            _run_generation(req, settings, mem, HumanMessage(content=req.message), run)
+        )
+
+    q: asyncio.Queue[dict[str, str] | None] = asyncio.Queue()
+    run.subscribers.add(q)
 
     async def event_generator():
-        chunks: list[str] = []
-        persisted = False
-        human_persisted = False
-        title_emitted = False
-        title_task = asyncio.create_task(_generate_title_async(req.message, settings))
-
-        def persist_remaining_sync() -> None:
-            """Uncancellable cleanup: no awaits here, so cancellation/GeneratorExit
-            cannot interrupt DB commits while we flush unsaved turns."""
-            try:
-                if not human_persisted:
-                    mem.add_message(pending)
-                if chunks and not persisted:
-                    mem.add_message(AIMessage(content="".join(chunks)))
-            except Exception:
-                logger.exception(
-                    "failed to persist partial stream for session_id=%s",
-                    req.session_id,
-                )
-
-        async def next_title_event(force: bool = False) -> dict[str, str] | None:
-            nonlocal title_emitted
-            if title_emitted or (not force and not title_task.done()):
-                return None
-            title = await title_task
-            title_emitted = True
-            try:
-                await run_in_threadpool(_save_session_title, req.session_id, title, settings)
-            except Exception as exc:
-                logger.warning("failed to persist title for %s: %s", req.session_id, exc)
-            # Default SSE event type carrying JSON so Spring's data-line relay
-            # forwards it unchanged and the client can distinguish it from {"content"}.
-            return {
-                "data": json.dumps(
-                    {"session_id": req.session_id, "title": title}, ensure_ascii=False
-                )
-            }
-
         try:
-            # Persist the user's message before streaming so a refresh, session switch
-            # or tab close mid-reply never leaves the conversation empty in history.
-            history = await _load_history(mem)
-            await _add_message(mem, pending)
-            human_persisted = True
-            # Pass pre-save history + pending so the LLM sees the turn exactly once.
-            messages = _build_messages(req, mem, pending, history)
-            llm_with_tools = _llm(streaming=True).bind(tools=tools)
-            has_tool_observation = False
-
-            for _ in range(MAX_TOOL_STEPS):
-                assistant_message = None
-                buffer_round_output = req.location is not None and not has_tool_observation
-                round_pieces: list[str] = []
-                async for chunk in llm_with_tools.astream(messages):
-                    assistant_message = chunk if assistant_message is None else assistant_message + chunk
-                    piece = _message_text(chunk.content)
-                    if piece and buffer_round_output:
-                        round_pieces.append(piece)
-                    elif piece:
-                        chunks.append(piece)
-                        yield {"data": json.dumps({"content": piece})}
-                    title_event = await next_title_event()
-                    if title_event is not None:
-                        yield title_event
-
-                if assistant_message is None:
+            while True:
+                item = await q.get()
+                if item is None:
                     break
-
-                tool_calls = _record_assistant_turn(messages, assistant_message)
-                if not tool_calls:
-                    for piece in round_pieces:
-                        chunks.append(piece)
-                        yield {"data": json.dumps({"content": piece})}
-                    break
-                has_tool_observation = (
-                    await _append_tool_messages(messages, tool_calls, req, settings)
-                    or has_tool_observation
-                )
-
-            await _add_message(mem, AIMessage(content="".join(chunks)))
-            persisted = True
-            # Title is committed to DB before [DONE], so any post-stream session
-            # refresh on the client already reads the generated title.
-            title_event = await next_title_event(force=True)
-            if title_event is not None:
-                yield title_event
-            yield {"data": "[DONE]"}
-        except asyncio.CancelledError:
-            logger.warning(
-                "chat stream cancelled/disconnected (session_id=%s, partial_chars=%d)",
-                req.session_id,
-                sum(len(c) for c in chunks),
-            )
-            raise
-        except Exception:
-            logger.exception("chat stream failed for session_id=%s", req.session_id)
-            raise
+                yield item
         finally:
-            if not title_task.done():
-                title_task.cancel()
-            persist_remaining_sync()
+            # Disconnect / refresh / tab close ONLY unsubscribes this SSE consumer.
+            # The generation task keeps running to completion in the background.
+            run.subscribers.discard(q)
 
     return EventSourceResponse(event_generator())
+
+
+@app.post("/chat/cancel", response_model=CancelReply)
+async def cancel_chat(req: CancelRequest) -> CancelReply:
+    run = _active_runs.get(req.session_id)
+    if run is None or run.task is None or run.task.done() or run.cancel_requested:
+        return CancelReply(cancelled=False)
+    run.cancel_requested = True
+    run.task.cancel()
+    return CancelReply(cancelled=True)
 
 
 @app.post("/chat/title", response_model=TitleReply)

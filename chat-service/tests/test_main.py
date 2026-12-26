@@ -16,6 +16,7 @@ from langchain_core.messages import (
 from pydantic import ValidationError
 
 from main import (
+    _save_title_after_disconnect,
     ASSISTANT_GREETING,
     LOCATION_MISSING_INSTRUCTIONS,
     TITLE_MAX_LEN,
@@ -32,6 +33,7 @@ from main import (
     _map_messages,
     _psycopg_conninfo,
     app,
+    chat_stream,
     tools,
 )
 
@@ -44,6 +46,9 @@ def mock_save_session_title():
     """Keep stream unit tests off real Postgres for title persistence."""
     with patch("main._save_session_title") as mock:
         yield mock
+    import main as _main
+
+    _main._active_runs.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -743,40 +748,112 @@ def test_chat_stream_emits_title_before_done_and_uses_fallback_on_error(
 @patch("main._memory")
 @patch("main._llm")
 @patch("main._require_runtime", return_value=_configured_settings())
-def test_chat_stream_cancellation_saves_human_and_partial_assistant(
+def test_chat_stream_client_disconnect_keeps_generation_running_to_completion(
     _mock_runtime, mock_llm, mock_memory, _mock_ensure_session
 ):
-    """Client disconnect (CancelledError mid-stream) must not lose DB commits to awaits."""
-    import asyncio as _asyncio
+    """Closing SSE consumer generator must NOT cancel the turn; full reply still persists."""
+    import asyncio as _a
+    from main import CancelRequest, cancel_chat  # noqa: F401
 
     mem = MagicMock()
     mem.messages = []
     mock_memory.return_value = mem
 
-    async def cancelling_astream(_messages):
-        yield AIMessageChunk(content="Partial answer so far. ")
-        raise _asyncio.CancelledError()
+    async def slow_astream(_messages):
+        yield AIMessageChunk(content="Hello ")
+        await _a.sleep(0.2)
+        yield AIMessageChunk(content="world")
 
-    bound = mock_llm.return_value.bind.return_value
-    bound.astream = cancelling_astream
+    mock_llm.return_value.bind.return_value.astream = slow_astream
 
-    gen = None
+    async def scenario():
+        resp = await chat_stream(ChatRequest(session_id="sess-detach", user_id=42, message="hi"))
+        agen = resp.body_iterator
+        while True:
+            item = await agen.__anext__()
+            if '"content"' in item["data"]:
+                break
+        # Simulate SSE consumer disconnect (same path event_generator finally takes)
+        await agen.aclose()
+        await _a.sleep(0.6)
+        assert "sess-detach" not in main_module._active_runs
 
-    async def run_generator_until_cancel():
-        nonlocal gen
-        from main import chat_stream as cs
+    import main as main_module
 
-        resp = await cs(ChatRequest(session_id="sess-cancel", user_id=42, message="hi there"))
-        gen = resp.body_iterator
-        with pytest.raises(_asyncio.CancelledError):
-            async for _ in gen:
-                pass
+    _a.run(scenario())
 
-    _asyncio.run(run_generator_until_cancel())
-
-    saved = [call.args[0] for call in mem.add_message.call_args_list]
+    saved = [c.args[0] for c in mem.add_message.call_args_list]
     human_msgs = [m for m in saved if isinstance(m, HumanMessage)]
     ai_msgs = [m for m in saved if isinstance(m, AIMessage)]
-    assert len(human_msgs) == 1, f"expected 1 human message, got {len(human_msgs)}"
-    assert len(ai_msgs) == 1, f"expected partial AI message to be saved synchronously, got {len(ai_msgs)}"
-    assert ai_msgs[0].content == "Partial answer so far. "
+    assert len(human_msgs) == 1
+    assert len(ai_msgs) == 1
+    assert ai_msgs[0].content == "Hello world", "background generation must finish full reply after disconnect"
+
+
+@patch("main._ensure_session_row")
+@patch("main._memory")
+@patch("main._llm")
+@patch("main._require_runtime", return_value=_configured_settings())
+def test_chat_cancel_endpoint_stops_generation_and_persists_partial(
+    _mock_runtime, mock_llm, mock_memory, _mock_ensure_session
+):
+    import asyncio as _a
+    import main as main_module
+    from main import CancelRequest, cancel_chat
+
+    mem = MagicMock()
+    mem.messages = []
+    mock_memory.return_value = mem
+
+    async def slow_astream(_messages):
+        yield AIMessageChunk(content="Partial ")
+        await _a.sleep(10)
+        yield AIMessageChunk(content="never")
+
+    mock_llm.return_value.bind.return_value.astream = slow_astream
+
+    async def scenario():
+        resp = await chat_stream(
+            ChatRequest(session_id="sess-cancel-api", user_id=42, message="hi")
+        )
+        agen = resp.body_iterator
+        seen_partial = False
+        while True:
+            item = await agen.__anext__()
+            if '"content"' in item["data"]:
+                seen_partial = True
+                break
+        assert seen_partial
+        cancel_resp = await cancel_chat(CancelRequest(session_id="sess-cancel-api"))
+        assert cancel_resp.cancelled is True
+        # Drain until [DONE] / sentinel closes the consumer stream cleanly
+        async for _ in agen:
+            pass
+        second = await cancel_chat(CancelRequest(session_id="sess-cancel-api"))
+        assert second.cancelled is False
+        assert "sess-cancel-api" not in main_module._active_runs
+
+    _a.run(scenario())
+
+    saved = [c.args[0] for c in mem.add_message.call_args_list]
+    human_msgs = [m for m in saved if isinstance(m, HumanMessage)]
+    ai_msgs = [m for m in saved if isinstance(m, AIMessage)]
+    assert len(human_msgs) == 1
+    assert len(ai_msgs) == 1
+    assert ai_msgs[0].content == "Partial "
+
+
+def test_save_title_after_disconnect_updates_title_without_touching_updated_at():
+    import asyncio as _a
+
+    async def main_coro():
+        loop = _a.get_running_loop()
+        fut = loop.create_future()
+        fut.set_result("Proper LLM title")
+        task = _a.ensure_future(fut)
+        with patch("main._save_session_title") as mock_save:
+            await _save_title_after_disconnect(task, "sess-bg", _configured_settings())
+            assert mock_save.call_args[0][:2] == ("sess-bg", "Proper LLM title")
+            assert mock_save.call_args[0][3] is False
+
+    _a.run(main_coro())

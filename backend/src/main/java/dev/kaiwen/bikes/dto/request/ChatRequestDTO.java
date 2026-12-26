@@ -10,6 +10,8 @@ import jakarta.validation.constraints.PositiveOrZero;
 
 public record ChatRequestDTO(@NotBlank String message, String chatId, @Valid LocationDTO location) {
 
+    public record CancelRequest(@NotBlank String chatId) {}
+
     public record LocationDTO(
             @NotNull @DecimalMin("-90.0") @DecimalMax("90.0") Double lat,
             @NotNull @DecimalMin("-180.0") @DecimalMax("180.0") Double lng,

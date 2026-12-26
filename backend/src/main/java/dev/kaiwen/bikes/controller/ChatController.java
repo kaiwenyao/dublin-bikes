@@ -37,6 +37,12 @@ public class ChatController {
                 .body(emitter);
     }
 
+    @PostMapping("/cancel")
+    public ApiResponse<Void> cancelChat(@Valid @RequestBody ChatRequestDTO.CancelRequest request) {
+        chatService.cancelChatGeneration(request.chatId());
+        return ApiResponse.ok(null);
+    }
+
     @GetMapping("/sessions")
     public ApiResponse<List<ChatSessionVO>> listSessions() {
         return ApiResponse.ok(chatService.listSessions());

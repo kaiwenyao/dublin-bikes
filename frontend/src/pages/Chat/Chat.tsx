@@ -8,6 +8,7 @@ import {
   getChatSessionsAPI,
   getChatSessionMessagesAPI,
   deleteChatSessionAPI,
+  cancelChatAPI,
 } from '@/api/chat'
 import { getAccessToken } from '@/api/token'
 import { getMeAPI } from '@/api/user'
@@ -24,6 +25,7 @@ interface Message {
   id: string
   role: Role
   content: string
+  stopped?: boolean
 }
 
 interface PendingSession {
@@ -295,6 +297,7 @@ export default function Chat() {
   const [messages, setMessages] = useState<Message[]>([createWelcomeMessage()])
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
+  const [resumingReply, setResumingReply] = useState(false)
   const [chatId, setChatId] = useState('')
   const [sessions, setSessions] = useState<ChatSession[]>([])
   const [sessionsLoading, setSessionsLoading] = useState(false)
@@ -323,6 +326,8 @@ export default function Chat() {
   const sendingRef = useRef(false)
   const isMountedRef = useRef(true)
   const copyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const sessionRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastSendChatIdRef = useRef('')
 
   useEffect(() => {
     chatIdRef.current = chatId
@@ -406,9 +411,12 @@ export default function Chat() {
       setSessions(list)
       if (activeChatId) {
         const matchedId = findSessionIdByChatId(list, activeChatId)
+        const currentChatMatches =
+          extractChatId(chatIdRef.current) === extractChatId(activeChatId)
         setActiveSessionId((prev) => {
           const stillOnSameChat =
-            prev == null || extractChatId(prev) === extractChatId(activeChatId)
+            currentChatMatches ||
+            (prev != null && extractChatId(prev) === extractChatId(activeChatId))
           return stillOnSameChat ? (matchedId ?? prev) : prev
         })
       }
@@ -430,8 +438,63 @@ export default function Chat() {
       submitLockRef.current = false
       sendingRef.current = false
       if (copyResetTimerRef.current) clearTimeout(copyResetTimerRef.current)
+      if (sessionRefreshTimerRef.current) clearTimeout(sessionRefreshTimerRef.current)
     }
   }, [])
+
+  // If we open a session whose last saved turn is still awaiting the assistant's
+  // reply (e.g. after a page refresh), poll until the detached task commits it to DB.
+  useEffect(() => {
+    if (!resumingReply || !activeSessionId) return
+    const targetSessionId = activeSessionId
+    let cancelled = false
+    let attempts = 0
+
+    const finishFromHistory = (history: ChatMessageDTO[]) => {
+      const mapped = mapHistoryToMessages(targetSessionId, history)
+      if (mapped.length === 0) {
+        setMessages([createEmptyHistoryMessage()])
+        return
+      }
+      if (stickToBottomRef.current) pendingScrollToBottomRef.current = true
+      setMessages(mapped)
+    }
+
+    const timer = window.setInterval(() => {
+      attempts += 1
+      if (attempts > 60) {
+        window.clearInterval(timer)
+        if (!cancelled) {
+          setResumingReply(false)
+          getChatSessionMessagesAPI(targetSessionId)
+            .then((h) => { if (!cancelled) finishFromHistory(h) })
+            .catch(() => {})
+        }
+        return
+      }
+      getChatSessionMessagesAPI(targetSessionId)
+        .then((history) => {
+          if (cancelled) return
+          const last = history[history.length - 1]
+          if (last && last.role === 'assistant') {
+            window.clearInterval(timer)
+            stickToBottomRef.current = true
+            finishFromHistory(history)
+            // Pick up the LLM title committed alongside the reply.
+            void loadSessions({ silent: true })
+            setResumingReply(false)
+          }
+        })
+        .catch(() => {
+          // Transient network errors during polling are ignored until timeout.
+        })
+    }, 2000)
+
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [resumingReply, activeSessionId])
 
   // Focus composer on desktop once the page settles.
   useEffect(() => {
@@ -462,14 +525,25 @@ export default function Chat() {
     releaseSubmitLock()
   }
 
+  const scheduleSessionsRefresh = (delayMs: number, activeChatId?: string) => {
+    if (sessionRefreshTimerRef.current) clearTimeout(sessionRefreshTimerRef.current)
+    sessionRefreshTimerRef.current = setTimeout(() => {
+      sessionRefreshTimerRef.current = null
+      if (isMountedRef.current) void loadSessions({ silent: true, activeChatId })
+    }, delayMs)
+  }
+
   const handleSelectSession = async (session: ChatSession) => {
     setMobileHistoryOpen(false)
     // Clicking the already-active conversation must not abort its live stream.
     if (session.id === activeSessionId && !loadingHistory) return
 
+    const wasSending = sendingRef.current
     abortRef.current?.abort()
     finishSending()
     setPendingSession(null)
+    setResumingReply(false)
+    if (wasSending) scheduleSessionsRefresh(4000)
 
     const requestId = historyRequestIdRef.current + 1
     historyRequestIdRef.current = requestId
@@ -482,8 +556,12 @@ export default function Chat() {
       const history = await getChatSessionMessagesAPI(session.id)
       if (!isMountedRef.current || requestId !== historyRequestIdRef.current) return
       const historyMessages = mapHistoryToMessages(session.id, history)
+      const stillGenerating =
+        historyMessages.length > 0 &&
+        historyMessages[historyMessages.length - 1].role === 'user'
       pendingScrollToBottomRef.current = historyMessages.length > 0
       stickToBottomRef.current = true
+      setResumingReply(stillGenerating)
       setMessages(historyMessages.length > 0 ? historyMessages : [createEmptyHistoryMessage()])
     } catch (error) {
       if (!isMountedRef.current || requestId !== historyRequestIdRef.current) return
@@ -502,13 +580,16 @@ export default function Chat() {
   }
 
   const handleStartNewChat = () => {
+    const wasSending = sendingRef.current
     abortRef.current?.abort()
     finishSending()
+    if (wasSending) scheduleSessionsRefresh(5000)
     historyRequestIdRef.current += 1
     setActiveSessionId(null)
     setChatId('')
     chatIdRef.current = ''
     setPendingSession(null)
+    setResumingReply(false)
     setInput('')
     setLoadingHistory(false)
     setShowScrollToBottom(false)
@@ -574,12 +655,19 @@ export default function Chat() {
     abortRef.current?.abort()
     setMessages((prev) => {
       const last = prev[prev.length - 1]
-      if (last && last.role === 'assistant' && last.content.trim() === '') {
-        return prev.slice(0, -1)
+      if (last && last.role === 'assistant') {
+        return prev.map((m, i) =>
+          i === prev.length - 1 ? { ...m, stopped: true } : m
+        )
       }
       return prev
     })
     finishSending()
+    const stoppedChatId = lastSendChatIdRef.current || chatIdRef.current
+    // Explicit Stop (unlike refresh/switching) cancels generation on the server,
+    // which commits the partial reply and still finishes generating the title.
+    if (stoppedChatId) void cancelChatAPI(stoppedChatId)
+    scheduleSessionsRefresh(4500, stoppedChatId || undefined)
   }
 
   const handleCopyMessage = async (message: Message) => {
@@ -610,6 +698,7 @@ export default function Chat() {
     submitLockRef.current = true
     sendingRef.current = true
     setSending(true)
+    setResumingReply(false)
     stickToBottomRef.current = true
     setShowScrollToBottom(false)
     const controller = new AbortController()
@@ -661,6 +750,7 @@ export default function Chat() {
       return
     }
 
+    lastSendChatIdRef.current = resolvedChatId
     const alreadyInSidebar = sessionsRef.current.some(
       (s) => extractChatId(s.id) === extractChatId(resolvedChatId)
     )
@@ -753,9 +843,9 @@ export default function Chat() {
     void sendMessage(input)
   }
 
-  const handleRetryFailed = (failedMessageId: string, question: string) => {
+  const handleRetryMessage = (targetMessageId: string, question: string) => {
     if (sendingRef.current || submitLockRef.current) return
-    setMessages((prev) => prev.filter((m) => m.id !== failedMessageId))
+    setMessages((prev) => prev.filter((m) => m.id !== targetMessageId))
     void sendMessage(question)
   }
 
@@ -1089,7 +1179,7 @@ export default function Chat() {
                       </div>
 
                       <div className="min-w-0 flex-1">
-                        {isStreamingEmpty ? (
+                        {isStreamingEmpty && !msg.stopped ? (
                           <div className="py-1.5">
                             <ChatThinkingIndicator />
                           </div>
@@ -1105,7 +1195,7 @@ export default function Chat() {
                               <div className="mt-3 flex flex-wrap items-center gap-2">
                                 <button
                                   type="button"
-                                  onClick={() => handleRetryFailed(msg.id, failedUserText)}
+                                  onClick={() => handleRetryMessage(msg.id, failedUserText)}
                                   className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-red-700 focus-visible:outline-2 focus-visible:outline-red-600"
                                 >
                                   Try again
@@ -1124,7 +1214,29 @@ export default function Chat() {
                           </div>
                         ) : (
                           <>
-                            <ChatMessageContent content={msg.content} />
+                            {msg.content.trim() && <ChatMessageContent content={msg.content} />}
+                            {msg.stopped && (
+                              <div className="mt-2 flex flex-wrap items-center gap-2.5 text-xs text-slate-500">
+                                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                                  Stopped
+                                </span>
+                                <span>Generation stopped</span>
+                                {getLastUserTextBefore(messages, index) && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleRetryMessage(
+                                        msg.id,
+                                        getLastUserTextBefore(messages, index)
+                                      )
+                                    }
+                                    className="cursor-pointer font-medium text-[#007EA7] underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-[#007EA7]"
+                                  >
+                                    Retry response
+                                  </button>
+                                )}
+                              </div>
+                            )}
                             {msg.content.trim() && (
                               <div className="mt-1 -ml-2 flex items-center transition-opacity duration-150 md:opacity-0 md:group-hover/msg:opacity-100 md:group-focus-within/msg:opacity-100">
                                 <button
@@ -1158,6 +1270,23 @@ export default function Chat() {
                     </div>
                   )
                 })}
+
+                {resumingReply && !sending && (
+                  <div className="flex items-start gap-3">
+                    <div
+                      className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#00A8E8]/10 text-[#007EA7]"
+                      aria-hidden
+                    >
+                      <BikeGlyph className="h-4 w-4" />
+                    </div>
+                    <div className="space-y-1 py-1.5">
+                      <ChatThinkingIndicator />
+                      <p className="text-[11px] text-slate-400">
+                        Reply is still generating in the background — it will appear here automatically.
+                      </p>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>

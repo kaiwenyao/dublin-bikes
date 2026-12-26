@@ -186,6 +186,26 @@ class ChatServiceTest {
     }
 
     @Test
+    void cancelChatGeneration_validSession_callsClientCancel() {
+        ChatSession existing = session("user_1_chat_abc", 1);
+        when(chatSessionRepository.findById("user_1_chat_abc")).thenReturn(Optional.of(existing));
+
+        chatService.cancelChatGeneration("abc");
+
+        verify(chatServiceClient).cancel("user_1_chat_abc");
+    }
+
+    @Test
+    void cancelChatGeneration_otherUsersSession_throws404() {
+        ChatSession other = session("user_1_chat_abc", 2);
+        when(chatSessionRepository.findById("user_1_chat_abc")).thenReturn(Optional.of(other));
+
+        assertThatThrownBy(() -> chatService.cancelChatGeneration("abc"))
+                .isInstanceOf(BusinessException.class);
+        verify(chatServiceClient, never()).cancel(any());
+    }
+
+    @Test
     void deleteSession_validSession_deletesRow() {
         ChatSession session = session("user_1_chat_default", 1);
         when(chatSessionRepository.findById("user_1_chat_default"))

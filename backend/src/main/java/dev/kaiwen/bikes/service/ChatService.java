@@ -184,6 +184,17 @@ public class ChatService {
         chatSessionRepository.deleteById(sessionId);
     }
 
+    public void cancelChatGeneration(String chatId) {
+        int userId = currentUserId();
+        String sessionId = generateSessionId(userId, chatId);
+        chatSessionRepository.findById(sessionId).ifPresent(session -> {
+            if (!session.getUserId().equals(userId)) {
+                throw new BusinessException(ApiCodes.GENERIC_ERROR, "session not found", 404);
+            }
+        });
+        chatServiceClient.cancel(sessionId);
+    }
+
     ChatSession ensureSession(String sessionId, int userId) {
         Optional<ChatSession> existing = chatSessionRepository.findById(sessionId);
         if (existing.isPresent()) {

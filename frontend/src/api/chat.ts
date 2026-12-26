@@ -8,6 +8,24 @@ export async function deleteChatSessionAPI(sessionId: string): Promise<void> {
   await request.delete(`${CHAT_ENDPOINTS.sessions}/${encodeURIComponent(sessionId)}`)
 }
 
+/** Explicit user Stop: asks backend to cancel the detached generation task. Best-effort. */
+export async function cancelChatAPI(chatId: string): Promise<void> {
+  const token = getAccessToken()
+  const url = `${API_BASE_URL || ''}${CHAT_ENDPOINTS.cancel}`.trim() || CHAT_ENDPOINTS.cancel
+  try {
+    await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ chat_id: chatId }),
+    })
+  } catch {
+    // Local UI has already stopped; ignore network hiccups on cancel.
+  }
+}
+
 export interface ChatStreamOptions {
   chat_id: string
   message: string

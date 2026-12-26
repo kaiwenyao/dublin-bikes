@@ -28,6 +28,16 @@ public class ChatServiceClient {
         return resp != null ? resp.title() : null;
     }
 
+    public void cancel(String sessionId) {
+        chatServiceRestClient
+                .post()
+                .uri("/chat/cancel")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("session_id", sessionId))
+                .retrieve()
+                .toBodilessEntity();
+    }
+
     public List<ChatMessageVO> history(String sessionId) {
         return chatServiceRestClient
                 .get()

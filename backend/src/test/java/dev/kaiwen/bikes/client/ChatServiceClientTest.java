@@ -46,6 +46,20 @@ class ChatServiceClientTest {
     }
 
     @Test
+    void cancel_postsSessionIdToChatService() {
+        mainServer
+                .expect(requestTo("http://localhost/chat/cancel"))
+                .andExpect(org.springframework.test.web.client.match.MockRestRequestMatchers.method(
+                        org.springframework.http.HttpMethod.POST))
+                .andExpect(org.springframework.test.web.client.match.MockRestRequestMatchers.content()
+                        .json("{\"session_id\":\"user_1_chat_a\"}"))
+                .andRespond(withSuccess("{\"cancelled\":true}", MediaType.APPLICATION_JSON));
+
+        client.cancel("user_1_chat_a");
+        mainServer.verify();
+    }
+
+    @Test
     void history_ok_returnsMessages() {
         mainServer
                 .expect(requestTo("http://localhost/sessions/user_1_chat_default/messages"))
