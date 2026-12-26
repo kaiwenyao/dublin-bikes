@@ -32,7 +32,8 @@ curl http://localhost:8002/health
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/health` | Liveness; `configured` reflects env |
-| POST | `/chat/stream` | SSE stream (`data: {"content":"..."}` then `data: [DONE]`) |
+| POST | `/chat/stream` | SSE stream (`data: {"content":"..."}`, a `data: {"session_id":"...","title":"..."}` frame persisted before completion, then `data: [DONE]`). Generation runs in a background task independent of the SSE connection: disconnecting/refreshing does not cancel it, and the completed turn is persisted to `message_store`. |
+| POST | `/chat/cancel` | Explicitly stop an in-progress generation (`{"session_id":"..."}` -> `{"cancelled":true/false}`); partial reply is saved and title still completes. |
 | POST | `/chat/title` | Generate session title |
 | GET | `/sessions/{session_id}/messages` | Message history |
 

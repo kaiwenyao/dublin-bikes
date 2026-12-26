@@ -57,21 +57,21 @@ function LayoutShell() {
   const { pathname } = useLocation()
   const { pendingPath } = useNavigationIntent()
   const activePath = pendingPath ?? pathname
-  const isMapsPage = activePath === '/maps'
+  const isFullHeightPage = activePath === '/maps' || activePath === '/chat'
 
   return (
     <div
       className={
-        isMapsPage
+        isFullHeightPage
           ? 'relative flex h-screen flex-col overflow-hidden'
           : 'relative flex min-h-screen flex-col'
       }
     >
       <Header />
-      <main className={isMapsPage ? 'flex min-h-0 flex-1 flex-col' : 'flex flex-1 flex-col'}>
+      <main className={isFullHeightPage ? 'flex min-h-0 flex-1 flex-col' : 'flex flex-1 flex-col'}>
         <PageTransition />
       </main>
-      {!isMapsPage && <Footer />}
+      {!isFullHeightPage && <Footer />}
     </div>
   )
 }

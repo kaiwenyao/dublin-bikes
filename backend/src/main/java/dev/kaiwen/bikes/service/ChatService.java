@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -48,7 +49,6 @@ public class ChatService {
 
     private final ChatSessionRepository chatSessionRepository;
     private final ChatServiceClient chatServiceClient;
-    private final ChatTitleGenerator chatTitleGenerator;
     private final ChatServiceProperties properties;
     private final ObjectMapper objectMapper;
 
@@ -57,10 +57,6 @@ public class ChatService {
         int userId = currentUserId();
         String sessionId = generateSessionId(userId, chatId);
         ensureSession(sessionId, userId);
-
-        boolean needsTitle = chatSessionRepository.findById(sessionId)
-                .map(s -> s.getTitle() == null)
-                .orElse(false);
 
         String jsonBody;
         try {
@@ -95,12 +91,21 @@ public class ChatService {
                 .build();
 
         AtomicBoolean streamStarted = new AtomicBoolean(false);
-        emitter.onError(
-                ex -> log.debug("sse client disconnected or async error (response may be committed)", ex));
-        emitter.onTimeout(() -> finishEmitter(emitter, streamStarted.get(), null));
+        AtomicReference<InputStream> upstreamBody = new AtomicReference<>();
+        // Propagate browser disconnect/timeout to Python so it stops generating and
+        // flushes partial history instead of leaving an orphan stream.
+        emitter.onError(ex -> {
+            log.debug("sse client disconnected or async error (response may be committed)", ex);
+            closeQuietly(upstreamBody.get());
+        });
+        emitter.onTimeout(() -> {
+            closeQuietly(upstreamBody.get());
+            finishEmitter(emitter, streamStarted.get(), null);
+        });
 
         client.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream())
                 .thenAccept(response -> {
+                    upstreamBody.set(response.body());
                     int status = response.statusCode();
                     try (InputStream body = response.body()) {
                         if (status < 200 || status >= 300) {
@@ -128,14 +133,15 @@ public class ChatService {
                                     streamStarted.set(true);
                                 } catch (Exception e) {
                                     log.debug("sse emitter send failed (client likely disconnected)", e);
-                                    break;
+                                    closeQuietly(body);
+                                    finishEmitter(emitter, streamStarted.get(), null);
+                                    return;
                                 }
                             }
                         }
+                        // chat-service emits session title frames inside the SSE stream and
+                        // persists them before [DONE]; no separate post-stream title job needed.
                         finishEmitter(emitter, streamStarted.get(), null);
-                        if (needsTitle && streamStarted.get()) {
-                            chatTitleGenerator.generate(sessionId, message);
-                        }
                     } catch (Exception e) {
                         log.error("chat stream relay failed", e);
                         finishEmitter(emitter, streamStarted.get(), streamStarted.get() ? null : e);
@@ -176,6 +182,17 @@ public class ChatService {
             throw new BusinessException(ApiCodes.GENERIC_ERROR, "session not found", 404);
         }
         chatSessionRepository.deleteById(sessionId);
+    }
+
+    public void cancelChatGeneration(String chatId) {
+        int userId = currentUserId();
+        String sessionId = generateSessionId(userId, chatId);
+        chatSessionRepository.findById(sessionId).ifPresent(session -> {
+            if (!session.getUserId().equals(userId)) {
+                throw new BusinessException(ApiCodes.GENERIC_ERROR, "session not found", 404);
+            }
+        });
+        chatServiceClient.cancel(sessionId);
     }
 
     ChatSession ensureSession(String sessionId, int userId) {
@@ -234,6 +251,16 @@ public class ChatService {
      * After SSE bytes are flushed, avoid completeWithError — it triggers /error dispatch while the
      * response is committed and Spring Security cannot write an access-denied body.
      */
+    private static void closeQuietly(InputStream in) {
+        if (in != null) {
+            try {
+                in.close();
+            } catch (Exception ignored) {
+                // best-effort close on client disconnect
+            }
+        }
+    }
+
     private static void finishEmitter(SseEmitter emitter, boolean streamStarted, Throwable error) {
         try {
             if (!streamStarted && error != null) {

@@ -4,7 +4,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -49,7 +48,6 @@ class ChatServiceTest {
 
     @Mock private ChatSessionRepository chatSessionRepository;
     @Mock private ChatServiceClient chatServiceClient;
-    @Mock private ChatTitleGenerator chatTitleGenerator;
 
     @InjectMocks private ChatService chatService;
 
@@ -188,6 +186,26 @@ class ChatServiceTest {
     }
 
     @Test
+    void cancelChatGeneration_validSession_callsClientCancel() {
+        ChatSession existing = session("user_1_chat_abc", 1);
+        when(chatSessionRepository.findById("user_1_chat_abc")).thenReturn(Optional.of(existing));
+
+        chatService.cancelChatGeneration("abc");
+
+        verify(chatServiceClient).cancel("user_1_chat_abc");
+    }
+
+    @Test
+    void cancelChatGeneration_otherUsersSession_throws404() {
+        ChatSession other = session("user_1_chat_abc", 2);
+        when(chatSessionRepository.findById("user_1_chat_abc")).thenReturn(Optional.of(other));
+
+        assertThatThrownBy(() -> chatService.cancelChatGeneration("abc"))
+                .isInstanceOf(BusinessException.class);
+        verify(chatServiceClient, never()).cancel(any());
+    }
+
+    @Test
     void deleteSession_validSession_deletesRow() {
         ChatSession session = session("user_1_chat_default", 1);
         when(chatSessionRepository.findById("user_1_chat_default"))
@@ -240,7 +258,7 @@ class ChatServiceTest {
     }
 
     @Test
-    void chatStream_upstream5xx_completesWithErrorAndSkipsTitle() throws Exception {
+    void chatStream_upstream5xx_completesWithError() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
         server.createContext(
                 "/chat/stream",
@@ -271,19 +289,21 @@ class ChatServiceTest {
             assertThat(emitter.error.get()).isInstanceOf(BusinessException.class);
             BusinessException be = (BusinessException) emitter.error.get();
             assertThat(be.getStatus()).isEqualTo(502);
-            verify(chatTitleGenerator, never()).generate(any(), any());
         } finally {
             server.stop(0);
         }
     }
 
     @Test
-    void chatStream_upstream2xx_forwardsSseAndTriggersTitle() throws Exception {
+    void chatStream_upstream2xx_forwardsContentTitleAndDoneFrames() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
         server.createContext(
                 "/chat/stream",
                 exchange -> {
-                    String sse = "data: {\"content\":\"hi\"}\n\ndata: [DONE]\n\n";
+                    String sse =
+                            "data: {\"content\":\"hi\"}\n\n"
+                                    + "data: {\"session_id\":\"user_1_chat_default\",\"title\":\"Bike routes\"}\n\n"
+                                    + "data: [DONE]\n\n";
                     byte[] body = sse.getBytes(StandardCharsets.UTF_8);
                     exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
                     exchange.sendResponseHeaders(200, body.length);
@@ -311,7 +331,7 @@ class ChatServiceTest {
 
             assertThat(emitter.awaitDone(5, TimeUnit.SECONDS)).isTrue();
             assertThat(emitter.error.get()).isNull();
-            verify(chatTitleGenerator, timeout(5000)).generate("user_1_chat_default", "hello");
+            assertThat(emitter.sentCount.get()).isEqualTo(3);
         } finally {
             server.stop(0);
         }
@@ -538,6 +558,54 @@ class ChatServiceTest {
         assertThat(result.get(0).updatedAt()).isNull();
     }
 
+    @Test
+    void chatStream_emitterSendFails_stopsRelayWithoutErrorCompletion() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+        server.createContext(
+                "/chat/stream",
+                exchange -> {
+                    String sse =
+                            "data: {\"content\":\"one\"}\n\n"
+                                    + "data: {\"content\":\"two\"}\n\n"
+                                    + "data: [DONE]\n\n";
+                    byte[] body = sse.getBytes(StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+                    exchange.sendResponseHeaders(200, body.length);
+                    try (OutputStream out = exchange.getResponseBody()) {
+                        out.write(body);
+                    }
+                    exchange.close();
+                });
+        server.start();
+        try {
+            int port = server.getAddress().getPort();
+            setField(
+                    "properties",
+                    new ChatServiceProperties(
+                            "http://127.0.0.1:" + port, 1000, 5000, 10000, 3000));
+
+            TrackingSseEmitter emitter =
+                    new TrackingSseEmitter(5000L) {
+                        @Override
+                        public void send(SseEventBuilder builder)
+                                throws java.io.IOException {
+                            super.send(builder);
+                            if (sentCount.get() == 1) {
+                                throw new java.io.IOException("broken pipe");
+                            }
+                        }
+                    };
+
+            chatService.chatStream("hello", "disconnect", null, emitter);
+
+            assertThat(emitter.awaitDone(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(emitter.error.get()).isNull();
+            assertThat(emitter.sentCount.get()).isEqualTo(1);
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private static ChatSession session(String id, int userId) {
         ChatSession session = new ChatSession();
         session.setId(id);
@@ -553,10 +621,10 @@ class ChatServiceTest {
         field.set(chatService, value);
     }
 
-    private static final class TrackingSseEmitter extends SseEmitter {
+    private static class TrackingSseEmitter extends SseEmitter {
         private final CountDownLatch done = new CountDownLatch(1);
         private final AtomicReference<Throwable> error = new AtomicReference<>();
-        private final java.util.concurrent.atomic.AtomicInteger sentCount =
+        final java.util.concurrent.atomic.AtomicInteger sentCount =
                 new java.util.concurrent.atomic.AtomicInteger();
 
         TrackingSseEmitter(long timeout) {

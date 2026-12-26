@@ -8,12 +8,31 @@ export async function deleteChatSessionAPI(sessionId: string): Promise<void> {
   await request.delete(`${CHAT_ENDPOINTS.sessions}/${encodeURIComponent(sessionId)}`)
 }
 
+/** Explicit user Stop: asks backend to cancel the detached generation task. Best-effort. */
+export async function cancelChatAPI(chatId: string): Promise<void> {
+  const token = getAccessToken()
+  const url = `${API_BASE_URL || ''}${CHAT_ENDPOINTS.cancel}`.trim() || CHAT_ENDPOINTS.cancel
+  try {
+    await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ chat_id: chatId }),
+    })
+  } catch {
+    // Local UI has already stopped; ignore network hiccups on cancel.
+  }
+}
+
 export interface ChatStreamOptions {
   chat_id: string
   message: string
   location?: ChatLocation
   signal?: AbortSignal
   onMessage: (chunk: string) => void
+  onTitle?: (title: string, sessionId?: string) => void
   onDone?: () => void
   onError?: (error: Error) => void
 }
@@ -91,13 +110,38 @@ const isCompletionMarker = (chunk: string): boolean => {
   return normalized === '[DONE]' || normalized === '"[DONE]"'
 }
 
+/** Title frames are {"session_id":..., "title":"..."}; content frames always carry "content". */
+function parseTitleFrame(
+  raw: string
+): { title: string; sessionId?: string } | null {
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('{')) return null
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown> | null
+    if (
+      obj &&
+      typeof obj.title === 'string' &&
+      obj.title.trim() &&
+      !('content' in obj)
+    ) {
+      return {
+        title: obj.title.trim(),
+        sessionId: typeof obj.session_id === 'string' ? obj.session_id : undefined,
+      }
+    }
+  } catch {
+    // Not JSON — regular text chunk.
+  }
+  return null
+}
+
 function openStream(
   url: string,
   token: string,
   options: ChatStreamOptions,
   signal?: AbortSignal
 ): Promise<void> {
-  const { chat_id, message, location, onMessage, onDone, onError } = options
+  const { chat_id, message, location, onMessage, onTitle, onDone, onError } = options
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${token}`,
@@ -147,6 +191,11 @@ function openStream(
           completed = true
           onMessage(ev.data)
           notifyDoneOnce()
+          return
+        }
+        const titleFrame = parseTitleFrame(ev.data)
+        if (titleFrame) {
+          onTitle?.(titleFrame.title, titleFrame.sessionId)
           return
         }
         receivedContent = true
