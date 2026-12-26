@@ -538,6 +538,54 @@ class ChatServiceTest {
         assertThat(result.get(0).updatedAt()).isNull();
     }
 
+    @Test
+    void chatStream_emitterSendFails_stopsRelayWithoutErrorCompletion() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+        server.createContext(
+                "/chat/stream",
+                exchange -> {
+                    String sse =
+                            "data: {\"content\":\"one\"}\n\n"
+                                    + "data: {\"content\":\"two\"}\n\n"
+                                    + "data: [DONE]\n\n";
+                    byte[] body = sse.getBytes(StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+                    exchange.sendResponseHeaders(200, body.length);
+                    try (OutputStream out = exchange.getResponseBody()) {
+                        out.write(body);
+                    }
+                    exchange.close();
+                });
+        server.start();
+        try {
+            int port = server.getAddress().getPort();
+            setField(
+                    "properties",
+                    new ChatServiceProperties(
+                            "http://127.0.0.1:" + port, 1000, 5000, 10000, 3000));
+
+            TrackingSseEmitter emitter =
+                    new TrackingSseEmitter(5000L) {
+                        @Override
+                        public void send(SseEventBuilder builder)
+                                throws java.io.IOException {
+                            super.send(builder);
+                            if (sentCount.get() == 1) {
+                                throw new java.io.IOException("broken pipe");
+                            }
+                        }
+                    };
+
+            chatService.chatStream("hello", "disconnect", null, emitter);
+
+            assertThat(emitter.awaitDone(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(emitter.error.get()).isNull();
+            assertThat(emitter.sentCount.get()).isEqualTo(1);
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private static ChatSession session(String id, int userId) {
         ChatSession session = new ChatSession();
         session.setId(id);
@@ -553,10 +601,10 @@ class ChatServiceTest {
         field.set(chatService, value);
     }
 
-    private static final class TrackingSseEmitter extends SseEmitter {
+    private static class TrackingSseEmitter extends SseEmitter {
         private final CountDownLatch done = new CountDownLatch(1);
         private final AtomicReference<Throwable> error = new AtomicReference<>();
-        private final java.util.concurrent.atomic.AtomicInteger sentCount =
+        final java.util.concurrent.atomic.AtomicInteger sentCount =
                 new java.util.concurrent.atomic.AtomicInteger();
 
         TrackingSseEmitter(long timeout) {

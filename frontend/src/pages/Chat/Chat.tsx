@@ -463,9 +463,12 @@ export default function Chat() {
   }
 
   const handleSelectSession = async (session: ChatSession) => {
+    setMobileHistoryOpen(false)
+    // Clicking the already-active conversation must not abort its live stream.
+    if (session.id === activeSessionId && !loadingHistory) return
+
     abortRef.current?.abort()
     finishSending()
-    setMobileHistoryOpen(false)
     setPendingSession(null)
 
     const requestId = historyRequestIdRef.current + 1

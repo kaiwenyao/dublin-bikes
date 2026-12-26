@@ -26,6 +26,7 @@ from psycopg import Connection
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy import Engine, create_engine
 from sse_starlette.sse import EventSourceResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -281,10 +282,17 @@ def _ensure_session_row(
         # No explicit commit: pool.connection() commits on clean context exit.
 
 
+@lru_cache(maxsize=4)
+def _memory_engine(db_url: str) -> Engine:
+    """Share one SQLAlchemy pool per DB URL instead of leaking a new pool per request."""
+    return create_engine(db_url, pool_pre_ping=True)
+
+
 def _memory(session_id: str, settings: Settings) -> SQLChatMessageHistory:
+    assert settings.chat_db_url is not None
     return SQLChatMessageHistory(
         session_id=session_id,
-        connection=settings.chat_db_url,
+        connection=_memory_engine(settings.chat_db_url),
     )
 
 
@@ -635,6 +643,20 @@ async def chat_stream(req: ChatRequest) -> EventSourceResponse:
         title_emitted = False
         title_task = asyncio.create_task(_generate_title_async(req.message, settings))
 
+        def persist_remaining_sync() -> None:
+            """Uncancellable cleanup: no awaits here, so cancellation/GeneratorExit
+            cannot interrupt DB commits while we flush unsaved turns."""
+            try:
+                if not human_persisted:
+                    mem.add_message(pending)
+                if chunks and not persisted:
+                    mem.add_message(AIMessage(content="".join(chunks)))
+            except Exception:
+                logger.exception(
+                    "failed to persist partial stream for session_id=%s",
+                    req.session_id,
+                )
+
         async def next_title_event(force: bool = False) -> dict[str, str] | None:
             nonlocal title_emitted
             if title_emitted or (not force and not title_task.done()):
@@ -654,7 +676,12 @@ async def chat_stream(req: ChatRequest) -> EventSourceResponse:
             }
 
         try:
+            # Persist the user's message before streaming so a refresh, session switch
+            # or tab close mid-reply never leaves the conversation empty in history.
             history = await _load_history(mem)
+            await _add_message(mem, pending)
+            human_persisted = True
+            # Pass pre-save history + pending so the LLM sees the turn exactly once.
             messages = _build_messages(req, mem, pending, history)
             llm_with_tools = _llm(streaming=True).bind(tools=tools)
             has_tool_observation = False
@@ -689,8 +716,6 @@ async def chat_stream(req: ChatRequest) -> EventSourceResponse:
                     or has_tool_observation
                 )
 
-            await _add_message(mem, pending)
-            human_persisted = True
             await _add_message(mem, AIMessage(content="".join(chunks)))
             persisted = True
             # Title is committed to DB before [DONE], so any post-stream session
@@ -699,24 +724,20 @@ async def chat_stream(req: ChatRequest) -> EventSourceResponse:
             if title_event is not None:
                 yield title_event
             yield {"data": "[DONE]"}
+        except asyncio.CancelledError:
+            logger.warning(
+                "chat stream cancelled/disconnected (session_id=%s, partial_chars=%d)",
+                req.session_id,
+                sum(len(c) for c in chunks),
+            )
+            raise
         except Exception:
             logger.exception("chat stream failed for session_id=%s", req.session_id)
             raise
         finally:
             if not title_task.done():
                 title_task.cancel()
-            if chunks and not persisted:
-                try:
-                    # The human message may already be stored; re-adding it would
-                    # duplicate the user's turn in history (and the LLM context).
-                    if not human_persisted:
-                        await _add_message(mem, pending)
-                    await _add_message(mem, AIMessage(content="".join(chunks)))
-                except Exception:
-                    logger.exception(
-                        "failed to persist partial stream for session_id=%s",
-                        req.session_id,
-                    )
+            persist_remaining_sync()
 
     return EventSourceResponse(event_generator())
 

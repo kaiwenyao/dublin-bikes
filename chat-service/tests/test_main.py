@@ -493,7 +493,7 @@ def test_chat_stream_offloads_memory_io_off_event_loop(
 @patch("main._memory")
 @patch("main._llm")
 @patch("main._require_runtime", return_value=_configured_settings())
-def test_chat_stream_does_not_persist_when_llm_fails_before_chunks(
+def test_chat_stream_preserves_human_message_when_llm_fails_before_chunks(
     _mock_runtime, mock_llm, mock_memory, _mock_ensure_session
 ):
     mem = MagicMock()
@@ -514,7 +514,12 @@ def test_chat_stream_does_not_persist_when_llm_fails_before_chunks(
     ) as response:
         list(response.iter_lines())
 
-    mem.add_message.assert_not_called()
+    # User turn is persisted up-front so refresh never shows an empty conversation;
+    # no assistant message should be fabricated when no tokens arrived.
+    saved = [call.args[0] for call in mem.add_message.call_args_list]
+    assert len(saved) == 1
+    assert isinstance(saved[0], HumanMessage)
+    assert saved[0].content == "hi"
 
 
 @patch.dict(
@@ -732,3 +737,46 @@ def test_chat_stream_emits_title_before_done_and_uses_fallback_on_error(
         "sess-title-1",
         "Where can I rent a bike near Trinity…",
     )
+
+
+@patch("main._ensure_session_row")
+@patch("main._memory")
+@patch("main._llm")
+@patch("main._require_runtime", return_value=_configured_settings())
+def test_chat_stream_cancellation_saves_human_and_partial_assistant(
+    _mock_runtime, mock_llm, mock_memory, _mock_ensure_session
+):
+    """Client disconnect (CancelledError mid-stream) must not lose DB commits to awaits."""
+    import asyncio as _asyncio
+
+    mem = MagicMock()
+    mem.messages = []
+    mock_memory.return_value = mem
+
+    async def cancelling_astream(_messages):
+        yield AIMessageChunk(content="Partial answer so far. ")
+        raise _asyncio.CancelledError()
+
+    bound = mock_llm.return_value.bind.return_value
+    bound.astream = cancelling_astream
+
+    gen = None
+
+    async def run_generator_until_cancel():
+        nonlocal gen
+        from main import chat_stream as cs
+
+        resp = await cs(ChatRequest(session_id="sess-cancel", user_id=42, message="hi there"))
+        gen = resp.body_iterator
+        with pytest.raises(_asyncio.CancelledError):
+            async for _ in gen:
+                pass
+
+    _asyncio.run(run_generator_until_cancel())
+
+    saved = [call.args[0] for call in mem.add_message.call_args_list]
+    human_msgs = [m for m in saved if isinstance(m, HumanMessage)]
+    ai_msgs = [m for m in saved if isinstance(m, AIMessage)]
+    assert len(human_msgs) == 1, f"expected 1 human message, got {len(human_msgs)}"
+    assert len(ai_msgs) == 1, f"expected partial AI message to be saved synchronously, got {len(ai_msgs)}"
+    assert ai_msgs[0].content == "Partial answer so far. "
