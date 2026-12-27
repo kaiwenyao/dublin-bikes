@@ -838,7 +838,7 @@ export default function Maps() {
               aria-live="polite"
               className="flex items-center gap-3 rounded-2xl border border-white/60 bg-white/95 px-5 py-3.5 shadow-xl backdrop-blur"
             >
-              <span className="h-5 w-5 shrink-0 animate-spin rounded-full border-2 border-[#00A8E8] border-t-transparent" />
+              <span aria-hidden="true" className="h-5 w-5 shrink-0 animate-spin rounded-full border-2 border-[#00A8E8] border-t-transparent" />
               <div>
                 <p className="text-sm font-semibold text-foreground">Loading stations...</p>
                 <p className="text-xs text-muted-foreground">Fetching station locations and live availability</p>
@@ -850,7 +850,7 @@ export default function Maps() {
               className="pointer-events-auto flex items-center gap-3 rounded-2xl border border-amber-200 bg-white/95 px-4 py-3 shadow-xl backdrop-blur"
             >
               <svg
-                className="h-5 w-5 shrink-0 text-amber-500"
+                aria-hidden="true" className="h-5 w-5 shrink-0 text-amber-500"
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
