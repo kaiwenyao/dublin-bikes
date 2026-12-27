@@ -5,6 +5,7 @@ import { getStationsAPI, getStationAvailabilityAPI, getStationsStatusAPI, getSta
 import { planJourneyAPI, type JourneyPlanResponse } from '@/api/journey'
 import Weather from '@/components/Weather'
 import { parseBackendUtcDateTime, formatChartAxisTime, formatChartTooltipTime } from '@/lib/datetime'
+import { filterHistoryByRange, sortHistoryByRequestedAt } from '@/lib/availability-history'
 import { createMapCameraIntent } from '@/lib/map-camera-intent'
 
 
@@ -115,20 +116,9 @@ export default function Maps() {
   const filteredHistory = useMemo(() => {
     if (fullStationHistory.length === 0) return [];
 
-    const now = Date.now();
-    return fullStationHistory.filter(item => {
-      // Parse time (compatible with numeric or string format)
-      const num = Number(item.last_update);
-      const itemTime = !isNaN(num)
-        ? num
-        : parseBackendUtcDateTime(String(item.last_update)).getTime();
-      
-      const diffMs = now - itemTime;
-      
-      // Filter based on selected range
-      if (historyRange === '4h') return diffMs <= 4 * 60 * 60 * 1000;
-      return true;
-    });
+    // Filter by scrape time (requested_at), not JCDecaux last_update which can
+    // stay frozen while a station's state is unchanged.
+    return filterHistoryByRange(fullStationHistory, historyRange);
   }, [fullStationHistory, historyRange]);
   const displayedChartData: ReadonlyArray<StationAvailabilityVO | PredictionChartData> =
     timeRange === 'history' ? filteredHistory : predictionData
@@ -622,13 +612,8 @@ export default function Maps() {
     getStationAvailabilityAPI(selectedStation.number)
       .then((data) => {
         if (!cancelled) {
-          const parseTime = (val: number | string) => {
-            const num = Number(val)
-            return !isNaN(num) ? num : new Date(String(val).replace(' ', 'T')).getTime()
-          }
-
-          // 1. Sort data by timestamp from oldest to newest
-          const sortedData = [...data].sort((a, b) => parseTime(a.last_update) - parseTime(b.last_update))
+          // 1. Sort data by scrape time (requested_at) from oldest to newest
+          const sortedData = sortHistoryByRequestedAt(data)
 
           // 2. Store sorted "complete data" into new State
           setFullStationHistory(sortedData)

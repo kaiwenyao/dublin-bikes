@@ -91,6 +91,26 @@ class StationRestIntegrationTest extends IntegrationTestBase {
     }
 
     @Test
+    void getAvailability_usesRequestedAtForWindowNotLastUpdate() {
+        persistStation(5, "Station C", 53.3f, -6.2f);
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+
+        // Stale JCDecaux timestamp (2 days old) but scraped recently: should appear.
+        persistAvailability(5, now.minusDays(2), now.minusMinutes(10), 4, 9);
+
+        ResponseEntity<Map> resp =
+                restTemplate.getForEntity("/api/stations/5/availability", Map.class);
+
+        assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        Map<?, ?> body = resp.getBody();
+        assertThat(body).isNotNull();
+        List<?> data = (List<?>) body.get("data");
+        assertThat(data).hasSize(1);
+        Map<?, ?> row = (Map<?, ?>) data.get(0);
+        assertThat(row.get("available_bikes")).isEqualTo(4);
+    }
+
+    @Test
     void getAvailability_whenStationMissing_returns404() {
         ResponseEntity<Map> resp =
                 restTemplate.getForEntity("/api/stations/999/availability", Map.class);
@@ -156,6 +176,15 @@ class StationRestIntegrationTest extends IntegrationTestBase {
     }
 
     private void persistAvailability(int number, LocalDateTime timestamp, int bikes, int stands) {
+        persistAvailability(number, timestamp, timestamp, bikes, stands);
+    }
+
+    private void persistAvailability(
+            int number,
+            LocalDateTime timestamp,
+            LocalDateTime requestedAt,
+            int bikes,
+            int stands) {
         Availability availability = new Availability();
         availability.setNumber(number);
         availability.setAvailableBikes(bikes);
@@ -163,8 +192,7 @@ class StationRestIntegrationTest extends IntegrationTestBase {
         availability.setStatus("OPEN");
         availability.setLastUpdate(1L);
         availability.setTimestamp(timestamp);
-        // requested_at is the scrape time — always <= timestamp (the JCDecaux data time)
-        availability.setRequestedAt(timestamp);
+        availability.setRequestedAt(requestedAt);
         availabilityRepository.saveAndFlush(availability);
     }
 }

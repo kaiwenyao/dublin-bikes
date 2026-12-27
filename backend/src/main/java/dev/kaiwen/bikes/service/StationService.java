@@ -29,7 +29,8 @@ public class StationService {
 
     public List<AvailabilityVO> getRecentAvailability(int number) {
         requireStation(number);
-        // availability.timestamp / requested_at are naive UTC (scraper/time_utils); never use JVM default zone
+        // availability.requested_at is naive UTC (scraper/time_utils); never use JVM default zone.
+        // Filter by scrape time so history stays populated even when last_update is unchanged.
         LocalDateTime since = LocalDateTime.now(ZoneOffset.UTC).minusDays(1);
         return stationMapper.toAvailabilityVOList(availabilityRepository.findRecent(number, since));
     }

@@ -9,11 +9,11 @@ import org.springframework.data.repository.query.Param;
 
 public interface AvailabilityRepository extends JpaRepository<Availability, Integer> {
 
-    List<Availability> findByNumberAndTimestampGreaterThanEqualOrderByTimestampDesc(
+    List<Availability> findByNumberAndRequestedAtGreaterThanEqualOrderByRequestedAtDesc(
             int number, LocalDateTime since);
 
     default List<Availability> findRecent(int number, LocalDateTime since) {
-        return findByNumberAndTimestampGreaterThanEqualOrderByTimestampDesc(number, since);
+        return findByNumberAndRequestedAtGreaterThanEqualOrderByRequestedAtDesc(number, since);
     }
 
     @Query(
