@@ -829,6 +829,59 @@ export default function Maps() {
         )}
       </div>
 
+      {/* Prominent non-blocking stations loading / error overlay */}
+      {(stationsLoading || (!stationsLoading && stationsError)) && (
+        <div className="pointer-events-none absolute left-1/2 top-24 z-30 w-max max-w-[calc(100vw-2rem)] -translate-x-1/2">
+          {stationsLoading ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-center gap-3 rounded-2xl border border-white/60 bg-white/95 px-5 py-3.5 shadow-xl backdrop-blur"
+            >
+              <span className="h-5 w-5 shrink-0 animate-spin rounded-full border-2 border-[#00A8E8] border-t-transparent" />
+              <div>
+                <p className="text-sm font-semibold text-foreground">Loading stations...</p>
+                <p className="text-xs text-muted-foreground">Fetching station locations and live availability</p>
+              </div>
+            </div>
+          ) : (
+            <div
+              role="alert"
+              className="pointer-events-auto flex items-center gap-3 rounded-2xl border border-amber-200 bg-white/95 px-4 py-3 shadow-xl backdrop-blur"
+            >
+              <svg
+                className="h-5 w-5 shrink-0 text-amber-500"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <circle cx="12" cy="12" r="10" />
+                <line x1="12" y1="8" x2="12" y2="12" />
+                <line x1="12" y1="16" x2="12.01" y2="16" />
+              </svg>
+              <div>
+                <p className="text-sm font-semibold text-foreground">Couldn&apos;t load stations</p>
+                <p className="text-xs text-muted-foreground">{stationsError}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setStationsError(null)}
+                aria-label="Dismiss stations error"
+                className="ml-1 rounded-lg p-1 text-muted-foreground transition hover:bg-gray-100 hover:text-foreground cursor-pointer"
+              >
+                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M18 6 6 18" />
+                  <path d="m6 6 12 12" />
+                </svg>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Left floating panel: station + location + weather combined */}
       <div
         className={`absolute top-24 left-4 bottom-10 z-20 w-72 pointer-events-auto rounded-2xl bg-white/90 backdrop-blur-sm shadow-lg p-4 flex flex-col overflow-visible transition-transform duration-300 ease-in-out ${panelOpen ? 'translate-x-0' : '-translate-x-[calc(100%+16px)]'}`}
@@ -855,9 +908,6 @@ export default function Maps() {
         {/* Station info */}
         <div className="flex items-center gap-2 mb-3">
           <span className="text-sm font-semibold text-foreground">Maps</span>
-          {stationsLoading && (
-            <span className="text-xs text-muted-foreground">Loading stations...</span>
-          )}
           {!stationsLoading && stationsError && (
             <span className="text-xs text-amber-600">{stationsError}</span>
           )}
