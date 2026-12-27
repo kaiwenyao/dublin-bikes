@@ -99,8 +99,44 @@ class AvailabilityRepositoryTest {
         entityManager.persist(station);
     }
 
+    @Test
+    void findRecent_filtersAndOrdersByRequestedAtEvenWhenTimestampIsStale() {
+        LocalDateTime staleTimestamp = LocalDateTime.parse("2025-01-19T00:00:00");
+        LocalDateTime since = LocalDateTime.parse("2025-01-20T09:00:00");
+        // Fresh scrape with a stale JCDecaux timestamp: must be included.
+        persistAvailability(
+                1, staleTimestamp, LocalDateTime.parse("2025-01-20T10:00:00"), 5, 8);
+        // Scrape outside the window: must be excluded despite any timestamp.
+        persistAvailability(
+                1, staleTimestamp, LocalDateTime.parse("2025-01-20T08:00:00"), 1, 12);
+        // Newest scrape: must come first.
+        persistAvailability(
+                1,
+                LocalDateTime.parse("2025-01-20T10:30:00"),
+                LocalDateTime.parse("2025-01-20T11:00:00"),
+                7,
+                6);
+        entityManager.flush();
+        entityManager.clear();
+
+        List<Availability> recent = availabilityRepository.findRecent(1, since);
+
+        assertThat(recent)
+                .extracting(Availability::getAvailableBikes)
+                .containsExactly(7, 5);
+    }
+
     private void persistAvailability(
             int number, LocalDateTime timestamp, int bikes, int stands) {
+        persistAvailability(number, timestamp, timestamp.plusSeconds(5), bikes, stands);
+    }
+
+    private void persistAvailability(
+            int number,
+            LocalDateTime timestamp,
+            LocalDateTime requestedAt,
+            int bikes,
+            int stands) {
         Availability availability = new Availability();
         availability.setNumber(number);
         availability.setAvailableBikes(bikes);
@@ -108,7 +144,7 @@ class AvailabilityRepositoryTest {
         availability.setStatus("OPEN");
         availability.setLastUpdate(1L);
         availability.setTimestamp(timestamp);
-        availability.setRequestedAt(timestamp.plusSeconds(5));
+        availability.setRequestedAt(requestedAt);
         entityManager.persist(availability);
     }
 }
